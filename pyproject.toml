@@ -1,0 +1,20 @@
+[project]
+name = "yukivla"
+version = "0.1.0"
+description = "Deterministic behaviour-tree decision replay"
+requires-python = ">=3.12,<3.13"
+dependencies = ["py-trees>=2.3,<3"]
+
+[dependency-groups]
+dev = ["pytest>=8,<10"]
+
+[project.scripts]
+yukivla-replay = "yukivla.replay:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["error"]
