@@ -3,13 +3,14 @@ name = "yukivla"
 version = "0.1.0"
 description = "Deterministic behaviour-tree decision replay"
 requires-python = ">=3.12,<3.13"
-dependencies = ["py-trees>=2.3,<3"]
+dependencies = ["py-trees>=2.3,<3", "opencv-python-headless>=4.10,<5", "numpy>=2,<3"]
 
 [dependency-groups]
 dev = ["pytest>=8,<10"]
 
 [project.scripts]
 yukivla-replay = "yukivla.replay:main"
+yukivla-stage2 = "yukivla.stage2:main"
 
 [build-system]
 requires = ["hatchling"]

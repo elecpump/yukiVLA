@@ -1,0 +1,15 @@
+{
+  "target_color": "blue",
+  "move_left_key": "A",
+  "move_right_key": "D",
+  "interact_key": "E",
+  "align_min": 0.45,
+  "align_max": 0.55,
+  "obs_stale_timeout_ms": 200,
+  "target_lost_timeout_ms": 2000,
+  "confirm_timeout_ms": 1000,
+  "max_interact_attempts": 2,
+  "total_timeout_ms": 15000,
+  "interact_tap_hold_ms": 50,
+  "eof_policy": "stop_on_eof"
+}

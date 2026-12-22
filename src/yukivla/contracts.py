@@ -1,10 +1,14 @@
-"""Stage 1 data contracts and strict JSON input validation."""
+"""Data contracts and strict JSON input validation."""
 
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, fields
 from enum import StrEnum
 import json
 import math
+from pathlib import PurePath, PureWindowsPath
 from typing import Any, Self
+
+import numpy as np
 
 
 class Color(StrEnum):
@@ -146,12 +150,119 @@ def _parse_float(value: str) -> float:
     return number
 
 
+def _unique_object(pairs: list[tuple[str, Any]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON field: {key}")
+        result[key] = value
+    return result
+
+
 def load_json(text: str) -> Any:
-    return json.loads(text, parse_constant=_reject_constant, parse_float=_parse_float)
+    return json.loads(text, parse_constant=_reject_constant, parse_float=_parse_float,
+                      object_pairs_hook=_unique_object)
 
 
 def dump_json(value: Any) -> str:
     return json.dumps(asdict(value), allow_nan=False, ensure_ascii=False)
+
+
+def validate_bgr_image(image: np.ndarray) -> None:
+    if (not isinstance(image, np.ndarray) or image.dtype != np.uint8
+            or image.ndim != 3 or image.shape[2] != 3 or image.size == 0):
+        raise ValueError("image must be a nonempty BGR uint8 pixel matrix")
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class FramePacket:
+    frame_id: int
+    captured_at_ms: int
+    source: Source
+    image: np.ndarray
+
+    def __post_init__(self) -> None:
+        _integer(self.frame_id, "frame_id")
+        _integer(self.captured_at_ms, "captured_at_ms")
+        object.__setattr__(self, "source", Source(self.source))
+        validate_bgr_image(self.image)
+
+
+@dataclass(frozen=True, slots=True)
+class AnnotatedDoor:
+    color: Color
+    center_x: float
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "color", Color(self.color))
+        _unit(self.center_x, "center_x")
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Self:
+        if set(_object(data)) != {"color", "center_x"}:
+            raise ValueError("annotated door requires exactly color and center_x")
+        return cls(**data)
+
+
+@dataclass(frozen=True, slots=True)
+class Stage2Annotation:
+    frame_id: int
+    captured_at_ms: int
+    image_path: str
+    doors: tuple[AnnotatedDoor, ...]
+    interact_prompt_visible: bool
+    opened_doors: tuple[Color, ...]
+
+    def __post_init__(self) -> None:
+        _integer(self.frame_id, "frame_id")
+        _integer(self.captured_at_ms, "captured_at_ms")
+        _string(self.image_path, "image_path")
+        if (not self.image_path.strip() or "\x00" in self.image_path
+                or PurePath(self.image_path).is_absolute()
+                or PureWindowsPath(self.image_path).anchor):
+            raise ValueError("image_path must be a nonempty relative path")
+        if not isinstance(self.doors, (list, tuple)) or not all(
+                isinstance(door, AnnotatedDoor) for door in self.doors):
+            raise ValueError("doors must be an array of AnnotatedDoor objects")
+        if len({door.color for door in self.doors}) != len(self.doors):
+            raise ValueError("doors must not contain duplicate colors")
+        if type(self.interact_prompt_visible) is not bool:
+            raise ValueError("interact_prompt_visible must be boolean")
+        if not isinstance(self.opened_doors, (list, tuple)):
+            raise ValueError("opened_doors must be an array")
+        colors = tuple(Color(color) for color in self.opened_doors)
+        if len(set(colors)) != len(colors):
+            raise ValueError("opened_doors must not contain duplicates")
+        object.__setattr__(self, "doors", tuple(self.doors))
+        object.__setattr__(self, "opened_doors", colors)
+
+    @classmethod
+    def from_dict(cls, data: dict) -> Self:
+        if set(_object(data)) != {field.name for field in fields(cls)}:
+            raise ValueError("Stage2Annotation requires exactly the documented fields")
+        data = data.copy()
+        data["doors"] = tuple(AnnotatedDoor.from_dict(door)
+                              for door in _array(data["doors"], "doors"))
+        data["opened_doors"] = _array(data["opened_doors"], "opened_doors")
+        return cls(**data)
+
+    @classmethod
+    def from_json(cls, text: str) -> Self:
+        return cls.from_dict(load_json(text))
+
+    @staticmethod
+    def validate_sequence(annotations: Iterable["Stage2Annotation"]) -> tuple["Stage2Annotation", ...]:
+        result = tuple(annotations)
+        seen = set()
+        previous = -1
+        for annotation in result:
+            if annotation.frame_id in seen:
+                raise ValueError("duplicate frame_id")
+            if annotation.captured_at_ms < previous:
+                raise ValueError("captured_at_ms regression")
+            seen.add(annotation.frame_id)
+            previous = annotation.captured_at_ms
+        return result
 
 
 @dataclass(frozen=True, slots=True)
