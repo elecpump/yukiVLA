@@ -11,6 +11,7 @@ dev = ["pytest>=8,<10"]
 [project.scripts]
 yukivla-replay = "yukivla.replay:main"
 yukivla-stage2 = "yukivla.stage2:main"
+yukivla-live = "yukivla.live:main"
 
 [build-system]
 requires = ["hatchling"]
