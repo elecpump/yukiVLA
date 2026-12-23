@@ -1,0 +1,49 @@
+{
+  "options": {
+    "probe_gpu": true,
+    "bench_vlm": false,
+    "bench_lora": false,
+    "model": ".venv-gpu/model",
+    "output": "docs\\blackwell\\probe.json",
+    "width": 448,
+    "height": 252,
+    "warmup": 100,
+    "iters": 1000,
+    "steps": 10
+  },
+  "results": [
+    {
+      "name": "NVIDIA GeForce RTX 5090 D v2",
+      "capability": [
+        12,
+        0
+      ],
+      "bf16": true,
+      "torch": "2.9.1+cu128",
+      "cuda": "12.8",
+      "arch": [
+        "sm_70",
+        "sm_75",
+        "sm_80",
+        "sm_86",
+        "sm_90",
+        "sm_100",
+        "sm_120"
+      ],
+      "total_mib": 24427.4375,
+      "free_mib": 22839.0,
+      "gemm_sdpa_backward": true,
+      "matmul": [
+        "CUDAExecutionProvider"
+      ],
+      "packages": {
+        "onnxruntime-gpu": "1.23.2",
+        "transformers": "4.57.3",
+        "peft": "0.18.0",
+        "torchvision": "0.24.1+cu128",
+        "accelerate": "1.12.0",
+        "onnx": "1.20.0"
+      }
+    }
+  ]
+}

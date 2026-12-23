@@ -1,0 +1,178 @@
+{
+  "options": {
+    "probe_gpu": false,
+    "bench_vlm": false,
+    "bench_lora": true,
+    "model": ".venv-gpu/model",
+    "output": "docs\\blackwell\\lora.json",
+    "width": 448,
+    "height": 252,
+    "warmup": 100,
+    "iters": 1000,
+    "steps": 10
+  },
+  "results": [
+    {
+      "batch": 1,
+      "checkpoint": false,
+      "frozen": true,
+      "fits": true,
+      "ms_per_step": 263.1655999990471,
+      "max_memory_allocated_mib": 9060.06689453125,
+      "max_memory_reserved_mib": 9174.0,
+      "loss": 0.6590152382850647,
+      "hours_per_epoch": [
+        2.1930466666587263,
+        4.3860933333174525
+      ]
+    },
+    {
+      "batch": 2,
+      "checkpoint": false,
+      "frozen": true,
+      "fits": true,
+      "ms_per_step": 327.6545199987595,
+      "max_memory_allocated_mib": 10712.06298828125,
+      "max_memory_reserved_mib": 11068.0,
+      "loss": 0.6886610388755798,
+      "hours_per_epoch": [
+        1.3652271666614981,
+        2.7304543333229963
+      ]
+    },
+    {
+      "batch": 4,
+      "checkpoint": false,
+      "frozen": true,
+      "fits": true,
+      "ms_per_step": 459.2152100012754,
+      "max_memory_allocated_mib": 13999.8974609375,
+      "max_memory_reserved_mib": 14606.0,
+      "loss": 0.7021759152412415,
+      "hours_per_epoch": [
+        0.9566983541693238,
+        1.9133967083386476
+      ]
+    },
+    {
+      "batch": 1,
+      "checkpoint": true,
+      "frozen": true,
+      "fits": true,
+      "ms_per_step": 397.8054400009569,
+      "max_memory_allocated_mib": 7478.2080078125,
+      "max_memory_reserved_mib": 7556.0,
+      "loss": 0.6543115973472595,
+      "hours_per_epoch": [
+        3.3150453333413075,
+        6.630090666682615
+      ]
+    },
+    {
+      "batch": 2,
+      "checkpoint": true,
+      "frozen": true,
+      "fits": true,
+      "ms_per_step": 448.3924799998931,
+      "max_memory_allocated_mib": 7570.40673828125,
+      "max_memory_reserved_mib": 7672.0,
+      "loss": 0.6709667444229126,
+      "hours_per_epoch": [
+        1.8683019999995545,
+        3.736603999999109
+      ]
+    },
+    {
+      "batch": 4,
+      "checkpoint": true,
+      "frozen": true,
+      "fits": true,
+      "ms_per_step": 586.3684800009651,
+      "max_memory_allocated_mib": 7780.60009765625,
+      "max_memory_reserved_mib": 7930.0,
+      "loss": 0.6860986351966858,
+      "hours_per_epoch": [
+        1.2216010000020106,
+        2.443202000004021
+      ]
+    },
+    {
+      "batch": 1,
+      "checkpoint": false,
+      "frozen": false,
+      "fits": true,
+      "ms_per_step": 397.06179999993765,
+      "max_memory_allocated_mib": 14049.8798828125,
+      "max_memory_reserved_mib": 14304.0,
+      "loss": 0.6277288794517517,
+      "hours_per_epoch": [
+        3.308848333332814,
+        6.617696666665628
+      ]
+    },
+    {
+      "batch": 2,
+      "checkpoint": false,
+      "frozen": false,
+      "fits": true,
+      "ms_per_step": 526.5209999997751,
+      "max_memory_allocated_mib": 18186.7578125,
+      "max_memory_reserved_mib": 19102.0,
+      "loss": 0.6481993794441223,
+      "hours_per_epoch": [
+        2.193837499999063,
+        4.387674999998126
+      ]
+    },
+    {
+      "batch": 4,
+      "checkpoint": false,
+      "frozen": false,
+      "fits": false,
+      "max_memory_allocated_mib": 22596.52978515625,
+      "max_memory_reserved_mib": 23494.0
+    },
+    {
+      "batch": 1,
+      "checkpoint": true,
+      "frozen": false,
+      "fits": true,
+      "ms_per_step": 700.2818699991622,
+      "max_memory_allocated_mib": 11347.95263671875,
+      "max_memory_reserved_mib": 11752.0,
+      "loss": 0.6672189831733704,
+      "hours_per_epoch": [
+        5.835682249993018,
+        11.671364499986035
+      ]
+    },
+    {
+      "batch": 2,
+      "checkpoint": true,
+      "frozen": false,
+      "fits": true,
+      "ms_per_step": 895.0466499991308,
+      "max_memory_allocated_mib": 11453.96142578125,
+      "max_memory_reserved_mib": 11956.0,
+      "loss": 0.6534019112586975,
+      "hours_per_epoch": [
+        3.729361041663045,
+        7.45872208332609
+      ]
+    },
+    {
+      "batch": 4,
+      "checkpoint": true,
+      "frozen": false,
+      "fits": true,
+      "ms_per_step": 1366.8850100017153,
+      "max_memory_allocated_mib": 11670.740234375,
+      "max_memory_reserved_mib": 12152.0,
+      "loss": 0.6561588048934937,
+      "hours_per_epoch": [
+        2.84767710417024,
+        5.69535420834048
+      ]
+    }
+  ]
+}

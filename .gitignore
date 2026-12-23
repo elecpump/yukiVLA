@@ -14,3 +14,8 @@ venv/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Blackwell benchmark
+.venv-gpu/
+*.safetensors
+.blackwell/
