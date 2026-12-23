@@ -1,6 +1,6 @@
 # 数据与执行契约
 
-[项目概览](../README.md) · [架构与模块职责](architecture.md) · [首个任务与验收用例](mvp.md)
+[项目概览](../README.md) · [架构与模块职责](architecture.md) · [首个任务与验收用例](mvp.md) · [v2 契约与兼容适配器](contracts_v2.md)
 
 本页定义首版字段、枚举和时间边界。调度顺序见[一轮决策](architecture.md#一轮决策)。所有示例均为设计样例。
 
