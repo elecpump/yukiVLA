@@ -328,7 +328,8 @@ class LiveRunnerV2:
             return
         if completed:
             session.interact_attempts += len(completed)
-            session.last_tap_completed_at_ms = clock_ms
+            # A capture can start while the backend is still delivering key-up.
+            session.last_tap_completed_at_ms = self._now(session)
             session.last_tap_frame_id = completed[-1].source_frame_id
             self._append_record(
                 session, clock_ms,
@@ -802,6 +803,8 @@ class LiveRunnerV2:
                         for s in recent
                     )
                     progress_snapshot = {
+                        "tap_in_progress": bool(self.executor.active_taps),
+                        "last_tap_completed_at_ms": session.last_tap_completed_at_ms,
                         "interact_attempts": session.interact_attempts,
                         "aborted_tap_count": session.aborted_tap_count,
                         "decision_id": token.decision_id,
@@ -821,6 +824,7 @@ class LiveRunnerV2:
                             frame=latest.frame,
                             observation=latest.observation,
                             context={
+                                "session_id": session.session_id,
                                 "interact_attempts": session.interact_attempts,
                                 "last_tap_completed_at_ms": session.last_tap_completed_at_ms,
                                 "last_tap_frame_id": session.last_tap_frame_id,

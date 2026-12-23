@@ -14,6 +14,7 @@ yukivla-stage2 = "yukivla.stage2:main"
 yukivla-live = "yukivla.live:main"
 yukivla-win32-smoke = "yukivla.win32_smoke:main"
 yukivla-hk-elderbug = "yukivla.hk_elderbug:main"
+yukivla-hk-dirtmouth = "yukivla.hk_dirtmouth:main"
 
 [build-system]
 requires = ["hatchling"]
