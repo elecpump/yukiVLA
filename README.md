@@ -2,7 +2,7 @@
 
 yukiVLA 是一个从游戏画面获取状态、用行为树选择操作的游戏 AI 项目。第一版的目标是让角色找到指定颜色的门，走到门前，执行交互，并根据新画面确认门已打开。
 
-**当前阶段为设计稿。** 已选定行为树作为决策方案。目录中已有架构和验收约定，运行程序、训练权重和回放素材待实现或采集。
+**当前阶段**：阶段 1（决策回放）、阶段 2（OpenCV 画面回放）、阶段 3（实时调度器、独立看门狗与 Windows 适配层）均已实现并通过单元测试，且已在**空洞骑士（中文 UI、1280×720 窗口化、德特茅斯虫长老对话）**跑通首条真实游戏闭环。后续演进方向为通用多键契约、YOLO11 视觉基线与本地实时 VLA。
 
 ## 从一次操作理解系统
 
@@ -31,7 +31,25 @@ yukiVLA 是一个从游戏画面获取状态、用行为树选择操作的游戏
 | 视觉 | OpenCV 起步，复杂目标候选为 YOLO11 + ONNX Runtime | 先用颜色与固定提示验证流程。目标外观变化或遮挡造成漏检后，再用相同素材比较检测器 |
 | 动作 | 先记录按键事件，再接键鼠执行器 | 回放时能逐帧核对按下、松开和点按，接入游戏后沿用同一组动作约定 |
 
-首版用配置指定任务目标。OCR、音频识别和学习型动作模型按实际游戏需求评估。依赖版本和推理设备在首次可运行实现中确定。
+首版用配置指定任务目标。Win32 实时层使用 `PrintWindow(PW_CLIENTONLY | PW_RENDERFULLCONTENT)`（失败时回退 `BitBlt`）捕获窗口客户区，默认通过同时填充 `wVk` 与 `wScan` 的 `SendInput` 合成键盘输入（另支持可选 `--scancode` 标志启用 `KEYEVENTF_SCANCODE`）。OCR、音频识别和学习型 VLA 策略按后续阶段实测推进。
+
+## 快速运行
+
+```powershell
+# 运行全量单元测试（阶段 1-3 + Win32 适配 + 空洞骑士离线回放）
+uv run pytest -q
+
+# 运行阶段 3 内存 2D 闭环演示
+uv run yukivla-live
+
+# 在真实本地 2D Win32 窗口上跑端到端烟测（或用 --probe 探测游戏窗口）
+uv run yukivla-win32-smoke
+uv run yukivla-win32-smoke --window-title "Hollow Knight" --probe --save-png probe.png
+
+# 运行空洞骑士德特茅斯虫长老对话实机闭环（默认方向键 LEFT/RIGHT/UP，Ctrl+Alt+F10 急停）
+uv run yukivla-hk-elderbug --dry-run
+uv run yukivla-hk-elderbug
+```
 
 ## 实现路线与术语
 
@@ -46,13 +64,13 @@ yukiVLA 是一个从游戏画面获取状态、用行为树选择操作的游戏
 
 建议将策略边界保留为 `Observation -> Policy -> ActionIntent`。首版 Policy 用行为树结合任务配置和只读进度决策。未来可在同一接口评估 VLA，沿用调度器的时限、提交校验与执行器的释键保护。
 
-目录规划（仅 docs 已有内容）：
+目录结构：
 
 ```text
 docs/       架构、契约与验收
-src/        帧源、视觉、黑板、行为树、执行器、调度器
-replays/    观测序列、截图与标注
-tests/      回放与实时验收
+src/        帧源、视觉、黑板、行为树、执行器、调度器、Win32 与空洞骑士适配
+replays/    观测序列、截图与标注（含空洞骑士实机校准样本）
+tests/      阶段 1-3 回放、看门狗保护与空洞骑士安全验收测试
 ```
 
 ## 源码阅读顺序

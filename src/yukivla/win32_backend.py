@@ -32,6 +32,7 @@ class Win32API(Protocol):
 
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_SCANCODE = 0x0008
 _NAMED_KEYS = {
     "BACKSPACE": 0x08, "TAB": 0x09, "ENTER": 0x0D, "SHIFT": 0x10,
     "CTRL": 0x11, "ALT": 0x12, "ESC": 0x1B, "SPACE": 0x20,
@@ -53,12 +54,13 @@ def virtual_key(key: str) -> int:
 
 
 class Win32Backend:
-    def __init__(self, hwnd: int, api: Win32API | None = None):
+    def __init__(self, hwnd: int, api: Win32API | None = None, *, use_scancode: bool = False):
         if not hwnd:
             raise ValueError("a target window handle is required")
         self.hwnd = hwnd
-        self.api = api if api is not None else CtypesWin32API()
+        self.api = api if api is not None else CtypesWin32API(use_scancode=use_scancode)
         self.cancelled = Event()
+        self._expected_client_size: tuple[int, int] | None = None
 
     @staticmethod
     def _check(operation) -> bool:
@@ -81,17 +83,26 @@ class Win32Backend:
             validate_bgr_image(image)
             return rect_ok and image.shape[:2] == (rect[3] - rect[1], rect[2] - rect[0])
 
-        return PreflightReport(
+        report = PreflightReport(
             self._check(lambda: self.api.is_windowed(self.hwnd)), rect_ok,
             self._check(lambda: self.api.dpi_valid(self.hwnd)),
             self._check(self.is_focused), self._check(capture_ok),
             self._check(lambda: self.api.input_allowed(self.hwnd)),
             self._check(self.api.register_emergency_hotkey),
         )
+        if report.ok and rect is not None:
+            self._expected_client_size = (rect[3] - rect[1], rect[2] - rect[0])
+        return report
 
     def capture_frame(self, frame_id: int, captured_at_ms: int) -> FramePacket:
-        return FramePacket(frame_id, captured_at_ms, Source.LIVE,
-                           self.api.capture_client(self.hwnd))
+        image = self.api.capture_client(self.hwnd)
+        validate_bgr_image(image)
+        if (self._expected_client_size is not None
+                and image.shape[:2] != self._expected_client_size):
+            raise OSError(
+                f"client rect changed from {self._expected_client_size} to {image.shape[:2]}"
+            )
+        return FramePacket(frame_id, captured_at_ms, Source.LIVE, image)
 
     def send_key(self, key: str, event_type: KeyEventType) -> None:
         vk = virtual_key(key)
@@ -168,9 +179,10 @@ class _SidAndAttributes(C.Structure):
 
 
 class CtypesWin32API:
-    def __init__(self):
+    def __init__(self, *, use_scancode: bool = False):
         if sys.platform != "win32":
             raise OSError("native Win32 API requires Windows")
+        self.use_scancode = use_scancode
         self.user = C.WinDLL("user32", use_last_error=True)
         self.gdi = C.WinDLL("gdi32", use_last_error=True)
         self.kernel = C.WinDLL("kernel32", use_last_error=True)
@@ -201,6 +213,8 @@ class CtypesWin32API:
         bind(u, "SetThreadDpiAwarenessContext", handle, handle)
         bind(u, "GetDC", handle, handle)
         bind(u, "ReleaseDC", integer, handle, handle)
+        bind(u, "PrintWindow", boolean, handle, handle, W.UINT)
+        bind(u, "MapVirtualKeyW", W.UINT, W.UINT, W.UINT)
         bind(u, "SendInput", W.UINT, W.UINT, C.POINTER(_Input), integer)
         bind(u, "RegisterHotKey", boolean, handle, integer, W.UINT, W.UINT)
         bind(u, "UnregisterHotKey", boolean, handle, integer)
@@ -283,8 +297,11 @@ class CtypesWin32API:
                 if previous == C.c_void_p(-1).value:
                     previous = None
                     raise OSError("SelectObject failed")
-                self._require(self.gdi.BitBlt(memory, 0, 0, width, height,
-                                               source, 0, 0, 0x00CC0020))
+                # PW_CLIENTONLY (0x1) | PW_RENDERFULLCONTENT (0x2) captures
+                # DWM-composed DirectX/Unity windows where GDI BitBlt is black.
+                if not self.user.PrintWindow(hwnd, memory, 0x00000001 | 0x00000002):
+                    self._require(self.gdi.BitBlt(memory, 0, 0, width, height,
+                                                   source, 0, 0, 0x00CC0020))
                 self._require(self.gdi.GdiFlush())
                 raw = (C.c_ubyte * (width * height * 4)).from_address(pixels.value)
                 return np.ctypeslib.as_array(raw).reshape(height, width, 4)[:, :, :3].copy()
@@ -327,8 +344,14 @@ class CtypesWin32API:
             self.kernel.CloseHandle(process)
 
     def send_input(self, vk, flags):
+        scan = self.user.MapVirtualKeyW(vk, 0)
         entry = _Input(type=1)
-        entry.value.keyboard = _KeyboardInput(vk, 0, flags, 0, 0)
+        if self.use_scancode:
+            if not scan:
+                raise OSError(f"no hardware scan code for virtual key 0x{vk:02x}")
+            entry.value.keyboard = _KeyboardInput(0, scan, flags | KEYEVENTF_SCANCODE, 0, 0)
+        else:
+            entry.value.keyboard = _KeyboardInput(vk, scan, flags, 0, 0)
         return self._require(self.user.SendInput(1, C.byref(entry), C.sizeof(entry)))
 
     def _hotkey_loop(self):
