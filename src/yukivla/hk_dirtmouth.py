@@ -124,8 +124,9 @@ class DirtmouthPerceptor:
         prompts = tuple(k for k in ("listen", "rest", "inspect") if k in present)
         signals = {k: k in present for k in ("dialogue_flourish", "elderbug_nameplate",
                                               "knight_seated", "mapshop_notice")}
+        boxes = {k: m.bbox for k, m in matches.items() if k in present}
         return SceneObservation(*provenance, PerceptionStatus.OK, None, entities,
-                                bool(prompts), prompts, signals, {"scores": scores})
+                                bool(prompts), prompts, signals, {"scores": scores, "boxes": boxes})
 
 
 def _goal_visible(task_id: str, obs: SceneObservation) -> bool:
@@ -150,12 +151,18 @@ def _goal_visible(task_id: str, obs: SceneObservation) -> bool:
 
 
 class DirtmouthTaskVerifier:
-    def __init__(self, perceptor=None):
+    def __init__(self, perceptor=None, *, independent=False):
         self.perceptor = perceptor or DirtmouthPerceptor()
+        self.independent = independent
         self._preexisting = set()
 
     def verify(self, inputs: VerificationInput) -> VerificationResult:
-        obs = inputs.observation or self.perceptor(inputs.frame)
+        if self.independent and inputs.frame is None:
+            return VerificationResult(VerificationStatus.INVALID_EVIDENCE, "INVALID_FRAME",
+                                      None, None, {})
+        obs = None if self.independent else inputs.observation
+        if obs is None:
+            obs = self.perceptor(inputs.frame)
         if obs.perception_status != PerceptionStatus.OK:
             return VerificationResult(VerificationStatus.INVALID_EVIDENCE, obs.perception_error,
                                       None, None, {})
@@ -233,13 +240,21 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--samples", type=int, default=5)
     parser.add_argument("--scancode", action="store_true")
+    parser.add_argument("--perceptor", choices=("template", "yolo"), default="template")
+    parser.add_argument("--yolo-model", type=Path)
     args = parser.parse_args(argv)
+    if args.perceptor == "yolo" and not args.yolo_model:
+        parser.error("--yolo-model required for yolo")
     if args.samples < 1:
         parser.error("--samples must be positive")
     task = dirtmouth_task_spec(args.task)
     hwnd = resolve_hwnd(hwnd=args.hwnd, window_title=None if args.hwnd else args.window_title)
     report = {"window_identity": get_window_identity(hwnd), "task": task.task_id}
-    perceive = DirtmouthPerceptor()
+    if args.perceptor == "yolo":
+        from .yolo_vision import YoloOnnxPerceptor
+        perceive = YoloOnnxPerceptor(args.yolo_model)
+    else:
+        perceive = DirtmouthPerceptor()
     with Win32Backend(hwnd, use_scancode=args.scancode) as backend:
         if args.dry_run:
             start = time.monotonic()
@@ -258,8 +273,10 @@ def main(argv: list[str] | None = None) -> int:
         if not pre["verified"] or pre["down_keys"]:
             print(json.dumps(dict(report, error="control_keys_not_verified_up")))
             return 1
+        verifier = (DirtmouthTaskVerifier(DirtmouthPerceptor(), independent=True)
+                    if args.perceptor == "yolo" else DirtmouthTaskVerifier(perceive))
         with LiveRunnerV2(backend, task, DirtmouthRulePolicy(perceive),
-                          verifier=DirtmouthTaskVerifier(perceive), perception=perceive,
+                          verifier=verifier, perception=perceive,
                           policy_id="dirtmouth_rule", model_revision="1c") as runner:
             summary = runner.run()
         post = sample_os_keys(task.allowed_keys, samples=3, interval_s=.02)

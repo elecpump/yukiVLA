@@ -9,6 +9,7 @@ dependencies = ["py-trees>=2.3,<3", "opencv-python-headless>=4.10,<5", "numpy>=2
 dev = ["pytest>=8,<10"]
 
 [project.scripts]
+yukivla-record = "yukivla.recorder:main"
 yukivla-replay = "yukivla.replay:main"
 yukivla-stage2 = "yukivla.stage2:main"
 yukivla-live = "yukivla.live:main"
