@@ -54,6 +54,8 @@ def virtual_key(key: str) -> int:
 
 
 class Win32Backend:
+    controls_os_keys = True
+
     def __init__(self, hwnd: int, api: Win32API | None = None, *, use_scancode: bool = False):
         if not hwnd:
             raise ValueError("a target window handle is required")

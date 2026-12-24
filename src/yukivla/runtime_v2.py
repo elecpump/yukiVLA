@@ -760,6 +760,10 @@ class LiveRunnerV2:
 
     def _policy_loop(self, session: _SessionV2) -> None:
         try:
+            # A cancelled worker may outlive its session. Never share its inference cache.
+            policy = self.policy
+            if hasattr(policy, "for_session"):
+                policy = policy.for_session()
             while not session.done.is_set():
                 session.new_frame.wait(0.02)
                 session.new_frame.clear()
@@ -803,6 +807,7 @@ class LiveRunnerV2:
                         for s in recent
                     )
                     progress_snapshot = {
+                        "session_id": session.session_id,
                         "tap_in_progress": bool(self.executor.active_taps),
                         "last_tap_completed_at_ms": session.last_tap_completed_at_ms,
                         "interact_attempts": session.interact_attempts,
@@ -843,7 +848,7 @@ class LiveRunnerV2:
                 output: PolicyOutput | None = None
                 if (verifier_result is None
                         or verifier_result.status == VerificationStatus.PENDING):
-                    output = self.policy.decide(policy_input)
+                    output = policy.decide(policy_input)
                 inference_end_ms = self._now(session)
 
                 # Stage 3: short lock to re-validate token/deadlines and commit.
@@ -861,6 +866,8 @@ class LiveRunnerV2:
                     )
 
     def start_task(self, task: TaskSpec | None = None) -> _SessionV2:
+        if getattr(self.backend, "controls_os_keys", False) and hasattr(self.policy, "require_live_gate"):
+            self.policy.require_live_gate()
         with self.executor.lock:
             if self._closed or self.running or self.executor.residual_keys:
                 raise RuntimeError("runner must be open with no active task or residual keys")

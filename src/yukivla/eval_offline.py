@@ -137,7 +137,7 @@ def _counts(truth, predictions, times, task, tolerance, gt_up, duration):
                     c["negative"] += 1
                     c["false"] += edge
             j = i + h - 1
-            if j < n and h <= 4:
+            if j < n:
                 c[h, "n"] += 1
                 c[h, directions[j], direction] += 1
                 # Compare action keys, excluding runtime IDs and deadlines.
@@ -182,8 +182,7 @@ def _report(c):
             **macro(h),
             "exact_match_accuracy": c[h, "exact"] / c[h, "n"],
         }
-        for h in range(1, 5)
-        if c[h, "n"]
+        for h in sorted(k[0] for k in c if isinstance(k, tuple) and k[1] == "n")
     }
     tp, fp, fn = c["tp"], c["fp"], c["fn"]
     r = {
@@ -305,6 +304,10 @@ class ShuffledInstructionPolicy:
     def decide(self, inputs):
         return _decide(self.policy, inputs)
 
+    def reset(self):
+        if hasattr(self.policy, "reset"):
+            self.policy.reset()
+
 
 def _decide(policy, inputs):
     return getattr(policy, "decide", policy)(inputs)
@@ -355,8 +358,8 @@ def evaluate_manifest_split(
 ):
     if (
         split not in ("val", "holdout")
-        or history not in (1, 2, 4)
-        or horizon not in (1, 4)
+        or type(history) is not int or history < 1
+        or type(horizon) is not int or horizon < 1
     ):
         raise ValueError("invalid replay configuration")
     entries = verify_manifest(manifest, verify_files=verify_files)["splits"][split]
@@ -374,6 +377,8 @@ def evaluate_manifest_split(
     slices = {k: Counter() for k in SLICES}
     tasks = {}
     for e, condition in zip(entries, conditions):
+        if hasattr(predictor, "reset"):
+            predictor.reset()
         rows = trajectory(e)
         annotated = list(labels(rows))
         truth = [_action(d, bool(up)) for d, up in annotated]
@@ -438,14 +443,30 @@ def main(argv=None):
             "rule",
             "rule_shuffled",
             "rule_no_language",
+            "vla",
+            "vla_shuffled",
+            "vla_no_language",
         ),
         required=True,
     )
-    parser.add_argument("--history", type=int, choices=(1, 2, 4), default=1)
-    parser.add_argument("--horizon", type=int, choices=(1, 4), default=4)
+    parser.add_argument("--vla-checkpoint")
+    parser.add_argument("--history", type=int, choices=(1, 2, 4))
+    parser.add_argument("--horizon", type=int, choices=(1, 4))
     args = parser.parse_args(argv)
+    if args.baseline.startswith("vla") and not args.vla_checkpoint:
+        parser.error("VLA requires --vla-checkpoint")
     m = read_json(args.manifest)
-    if args.baseline == "copy_prev":
+    if args.baseline.startswith("vla"):
+        from .vla_model import load_vla_checkpoint
+        from .vla_policy import VLAPolicy
+
+        engine = load_vla_checkpoint(args.vla_checkpoint)
+        args.history = args.history or engine.config.history_k
+        args.horizon = args.horizon or engine.config.horizon_h
+        policy = VLAPolicy(engine)
+        if args.baseline == "vla_shuffled":
+            policy = ShuffledInstructionPolicy(policy)
+    elif args.baseline == "copy_prev":
         policy = CopyPreviousActionBaseline()
     elif args.baseline == "instruction_only":
         policy = InstructionOnlyBaseline(m["splits"]["train"])
@@ -457,9 +478,9 @@ def main(argv=None):
         m,
         args.split,
         policy,
-        history=args.history,
-        horizon=args.horizon,
-        no_language=args.baseline == "rule_no_language",
+        history=args.history or 1,
+        horizon=args.horizon or 4,
+        no_language=args.baseline.endswith("_no_language"),
         verify_files=args.verify_files,
     )
     print(json.dumps(dict(report, baseline=args.baseline)))

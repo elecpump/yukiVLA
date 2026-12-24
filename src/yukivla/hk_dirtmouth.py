@@ -242,12 +242,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--scancode", action="store_true")
     parser.add_argument("--perceptor", choices=("template", "yolo"), default="template")
     parser.add_argument("--yolo-model", type=Path)
+    parser.add_argument("--vla-checkpoint", type=Path)
     args = parser.parse_args(argv)
     if args.perceptor == "yolo" and not args.yolo_model:
         parser.error("--yolo-model required for yolo")
     if args.samples < 1:
         parser.error("--samples must be positive")
     task = dirtmouth_task_spec(args.task)
+    policy = None
+    if args.vla_checkpoint and not args.dry_run:
+        from .vla_model import load_vla_checkpoint
+        from .vla_policy import VLAPolicy
+
+        policy = VLAPolicy(load_vla_checkpoint(args.vla_checkpoint, require_live_gate=True))
     hwnd = resolve_hwnd(hwnd=args.hwnd, window_title=None if args.hwnd else args.window_title)
     report = {"window_identity": get_window_identity(hwnd), "task": task.task_id}
     if args.perceptor == "yolo":
@@ -275,9 +282,12 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         verifier = (DirtmouthTaskVerifier(DirtmouthPerceptor(), independent=True)
                     if args.perceptor == "yolo" else DirtmouthTaskVerifier(perceive))
-        with LiveRunnerV2(backend, task, DirtmouthRulePolicy(perceive),
+        history = policy.engine.config.history_k if policy else 2
+        with LiveRunnerV2(backend, task, policy or DirtmouthRulePolicy(perceive),
                           verifier=verifier, perception=perceive,
-                          policy_id="dirtmouth_rule", model_revision="1c") as runner:
+                          history_k=history, ring_capacity=max(8, history),
+                          policy_id="vla" if policy else "dirtmouth_rule",
+                          model_revision=str(args.vla_checkpoint) if policy else "1c") as runner:
             summary = runner.run()
         post = sample_os_keys(task.allowed_keys, samples=3, interval_s=.02)
         clean = post["verified"] and not post["down_keys"]
