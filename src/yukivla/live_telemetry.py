@@ -2,6 +2,7 @@
 
 import math
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from threading import Event
 
@@ -175,7 +176,33 @@ def live_budget(task):
     return replace(task, inference_timeout_ms=min(250, task.inference_timeout_ms))
 
 
-def _trial(backend, task, policy, stall_ms):
+class ProbeWorkerTimeout(TimeoutError):
+    """A probe worker may still own shared inference resources."""
+
+
+@contextmanager
+def probe_session(runner):
+    session = None
+    try:
+        session = runner.start_task()
+        yield session
+    finally:
+        try:
+            runner.cancel()
+        finally:
+            # Even a partially failed start may have launched workers.
+            try:
+                runner.wait_workers(timeout=2.0)
+            except TimeoutError as exc:
+                raise ProbeWorkerTimeout(str(exc)) from exc
+            except RuntimeError:
+                # Preflight failures leave no session to join. Preserve the
+                # original startup exception in that case.
+                if session is not None:
+                    raise
+
+
+def _trial(backend, task, policy, stall_ms, on_inject):
     finished = Event()
 
     class Stall:
@@ -192,9 +219,11 @@ def _trial(backend, task, policy, stall_ms):
                 inject = self.decision is None and bool(moving)
                 if inject:
                     self.decision = inputs.progress_snapshot["decision_id"]
-                    epoch = runner.executor.guard_epoch
+                    self.epoch = runner.executor.guard_epoch
                     start = len(runner.records)
             if inject:
+                if on_inject is not None:
+                    on_inject()
                 time.sleep(stall_ms / 1000)
                 self.end_ns = runner.clock_ns()
                 # The pause itself must own the successful movement releases.
@@ -205,7 +234,7 @@ def _trial(backend, task, policy, stall_ms):
                         if e.ok and e.type == "KEY_UP"
                     }
                     if (
-                        record.guard_epoch == epoch + 1
+                        record.guard_epoch == self.epoch + 1
                         and "INFERENCE_DEADLINE_EXPIRED" in record.warnings
                         and record.outcome_status == "RUNNING"
                         and moving <= released
@@ -218,11 +247,14 @@ def _trial(backend, task, policy, stall_ms):
             return policy.decide(inputs)
 
     probe = Stall()
-    k = policy.engine.config.history_k
-    with LiveRunnerV2(
-        backend, task, probe, history_k=k, ring_capacity=max(8, k)
-    ) as runner:
-        session = runner.start_task()
+    config = getattr(getattr(policy, "engine", None), "config", None)
+    k = getattr(config, "history_k", 2)
+    with (
+        LiveRunnerV2(
+            backend, task, probe, history_k=k, ring_capacity=max(8, k)
+        ) as runner,
+        probe_session(runner) as session,
+    ):
         deadline = time.monotonic() + 2 + stall_ms / 1000
         dropped = released = False
         while time.monotonic() < deadline and runner.running:
@@ -262,8 +294,26 @@ def _trial(backend, task, policy, stall_ms):
     )
     return {
         "passed": passed,
+        "injected": probe.decision is not None,
+        "inference_start_ms": late.inference_start_ms if dropped else None,
+        "inference_timeout_ms": task.inference_timeout_ms,
+        "release_ms": max(e.at_ms for e in probe.pause.emitted_events)
+        if probe.pause
+        else None,
+        "stall_end_ms": end_ms if dropped else None,
+        "inference_end_ms": late.inference_end_ms if dropped else None,
+        "initial_guard_epoch": probe.epoch if probe.decision is not None else None,
+        "pause_guard_epoch": probe.pause.guard_epoch if probe.pause else None,
+        "late_guard_epoch": late.guard_epoch if dropped else None,
         "released_before_finish": released,
         "inference_pause_ms": probe.pause.clock_ms if probe.pause else None,
+        "release_latency_ms": (
+            max(e.at_ms for e in probe.pause.emitted_events)
+            - late.inference_start_ms
+            - task.inference_timeout_ms
+            if released
+            else None
+        ),
         "guard_epoch_incremented": probe.pause is not None,
         "late_decision_dropped": dropped,
         "residual_keys": summary.residual_keys,
@@ -272,12 +322,14 @@ def _trial(backend, task, policy, stall_ms):
 
 
 def verify_watchdog_stall_release(
-    backend_factory, task, policy_factory, *, stall_ms=300, trials=3
+    backend_factory, task, policy_factory, *, stall_ms=300, trials=3, on_inject=None
 ):
     if stall_ms <= 250 or not math.isfinite(stall_ms) or trials < 1:
         raise ValueError("need stall >250 ms and positive trials")
     results = [
-        _trial(backend_factory(), live_budget(task), policy_factory(), stall_ms)
+        _trial(
+            backend_factory(), live_budget(task), policy_factory(), stall_ms, on_inject
+        )
         for _ in range(trials)
     ]
     return {
