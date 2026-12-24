@@ -110,6 +110,7 @@ class _SessionV2:
     records: list[TickLogRecordV2] = field(default_factory=list)
     stale_drops: list[tuple[int, str]] = field(default_factory=list)
     summary: RunSummaryV2 | None = None
+    workers: list[Thread] = field(default_factory=list)
 
 
 class LiveRunnerV2:
@@ -131,7 +132,7 @@ class LiveRunnerV2:
                  ring_capacity: int = 8,
                  capture_interval_ms: int = 10,
                  watchdog_interval_ms: int = 2,
-                 clock_ns: Callable[[], int] = time.monotonic_ns):
+                 clock_ns: Callable[[], int] = time.perf_counter_ns):
         if capture_interval_ms <= 0 or watchdog_interval_ms <= 0 or history_k <= 0:
             raise ValueError("intervals and history_k must be positive")
         if ring_capacity < history_k:
@@ -591,6 +592,15 @@ class LiveRunnerV2:
 
             if not self._within_deadlines_locked(
                     session, now, token=token, inference_start=inference_start_ms):
+                # Attribute a submit-time expiry to its attempt. A watchdog pause
+                # instead produces a separate stale-token record on completion.
+                pause = session.records[-1]
+                if pause.warnings and pause.warnings[0].endswith("_DEADLINE_EXPIRED"):
+                    session.records[-1] = replace(
+                        pause, decision_id=token.decision_id, source_frame_ids=frame_ids,
+                        source_capture_times=capture_times, inference_start_ms=inference_start_ms,
+                        inference_end_ms=inference_end_ms, rejection_reason=pause.warnings[0],
+                    )
                 return False
 
             # Independent TaskVerifier has sole authority for SUCCESS/VERIFIED_FAILURE.
@@ -886,13 +896,16 @@ class LiveRunnerV2:
                 buffer=FrameRingBuffer(maxlen=self.ring_capacity),
             )
             self._session = session
+            clock, origin = self.clock_ns, session.origin_ns
+            self.executor.event_clock_ms = lambda: max(0, (clock() - origin) // 1_000_000)
             try:
-                Thread(target=self._watchdog_loop, args=(session,), daemon=True,
-                       name=f"v2-watchdog-{session_id}").start()
-                Thread(target=self._capture_loop, args=(session,), daemon=True,
-                       name=f"v2-capture-{session_id}").start()
-                Thread(target=self._policy_loop, args=(session,), daemon=True,
-                       name=f"v2-policy-{session_id}").start()
+                for name, target in (("watchdog", self._watchdog_loop),
+                                     ("capture", self._capture_loop),
+                                     ("policy", self._policy_loop)):
+                    worker = Thread(target=target, args=(session,), daemon=True,
+                                    name=f"v2-{name}-{session_id}")
+                    worker.start()
+                    session.workers.append(worker)
             except BaseException:
                 self._finish_locked(
                     session, self._now(session),
@@ -917,6 +930,18 @@ class LiveRunnerV2:
             raise TimeoutError("live v2 session is still running")
         assert session.summary is not None
         return session.summary
+
+    def wait_workers(self, timeout: float | None = None) -> None:
+        """Join the current session outside the actuator lock, separately from release."""
+        with self.executor.lock:
+            if self._session is None:
+                raise RuntimeError("start a session first")
+            workers = tuple(self._session.workers)
+        deadline = None if timeout is None else time.perf_counter() + timeout
+        for worker in workers:
+            worker.join(None if deadline is None else max(0, deadline - time.perf_counter()))
+            if worker.is_alive():
+                raise TimeoutError(f"{worker.name} still running")
 
     def run(self, task: TaskSpec | None = None) -> RunSummaryV2:
         handlers = {}

@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import time
+from dataclasses import replace
 from pathlib import Path
 from queue import Full, Queue
 from threading import Condition, Event, Thread
@@ -22,7 +23,12 @@ from .hk_dirtmouth import (
 )
 from .runtime_v2 import LiveRunnerV2
 from .win32_backend import Win32Backend
-from .win32_window import get_window_identity, resolve_hwnd, sample_os_keys
+from .win32_window import (
+    get_window_identity,
+    is_os_key_down,
+    resolve_hwnd,
+    sample_os_keys,
+)
 
 FIELDS = [
     "episode_id",
@@ -207,6 +213,13 @@ def validate_dataset(path):
     }
 
 
+def assert_no_holdout_leakage(meta, frozen_holdout, *, blocked_spawn_buckets=()):
+    from .dataset_v2 import check_correction, frozen_ids
+
+    locked = frozen_ids(frozen_holdout) if frozen_holdout is not None else set()
+    check_correction(meta, locked, blocked_spawn_buckets or ())
+
+
 class Recorder:
     def __init__(
         self,
@@ -224,9 +237,26 @@ class Recorder:
         parent_trajectory_id=None,
         save_snapshot_id="unknown",
         spawn_bucket="unknown",
+        instruction_family_id: str | None = None,
+        frozen_holdout=None,
+        blocked_spawn_buckets=(),
+        policy=None,
+        takeover_event=None,
+        vla_checkpoint=None,
     ):
         if not 0 < fps <= 1000 or maxsize < 1 or not 0 < poll_interval_ms < math.inf:
             raise ValueError("invalid recording cadence or capacity")
+        from .dataset_v2 import resolve_instruction
+
+        if mode not in ("teacher", "human", "takeover", "dagger"):
+            raise ValueError("unknown recording mode")
+        if instruction_family_id is not None:
+            task = replace(
+                task,
+                instruction=resolve_instruction(task.task_id, instruction_family_id),
+            )
+        self.takeover_event = takeover_event or Event()
+        self.policy = policy
         eid = uuid4().hex
         self.path = Path(root) / eid
         self.task, self.backend, self.sampler = task, backend, sampler
@@ -240,7 +270,8 @@ class Recorder:
             "parent_trajectory_id": parent_trajectory_id or eid,
             "save_snapshot_id": save_snapshot_id,
             "spawn_bucket": spawn_bucket,
-            "instruction_family_id": task.task_id,
+            "instruction_family_id": instruction_family_id or task.task_id,
+            "takeover_at_ms": None,
             "room_id": "dirtmouth",
             "teacher_version": "dirtmouth_rule.1c" if mode == "teacher" else "none",
             "collection_source": mode,
@@ -252,6 +283,29 @@ class Recorder:
             "bytes_written": 0,
             "max_poll_gap_ms": 0,
         }
+        if mode in ("takeover", "dagger"):
+            assert_no_holdout_leakage(
+                self.meta, frozen_holdout, blocked_spawn_buckets=blocked_spawn_buckets
+            )
+            if vla_checkpoint is not None:
+                from .vla_model import load_vla_checkpoint
+                from .vla_policy import VLAPolicy
+
+                if policy is not None:
+                    raise ValueError("choose one autonomous policy")
+                self.policy = VLAPolicy(
+                    load_vla_checkpoint(vla_checkpoint, require_live_gate=True)
+                )
+                self.meta["teacher_version"] = str(vla_checkpoint)
+            elif policy == "rule":
+                self.policy = DirtmouthRulePolicy()
+                self.meta["teacher_version"] = "dirtmouth_rule.1c"
+            elif policy is None:
+                self.meta["takeover_at_ms"] = 0
+            else:
+                self.meta["teacher_version"] = type(policy).__name__
+        elif policy is not None or vla_checkpoint is not None:
+            raise ValueError("autonomous rollout options require takeover or dagger")
         self.queue = Queue(maxsize)
         self.events = []
         self.held = set()
@@ -272,7 +326,9 @@ class Recorder:
                     "at_ms": at,
                     "key": key,
                     "event_type": "KEY_DOWN" if key in current else "KEY_UP",
-                    "source": self.meta["collection_source"],
+                    "source": "takeover"
+                    if self.meta["collection_source"] == "dagger"
+                    else self.meta["collection_source"],
                 }
             )
         self.held = current
@@ -286,15 +342,50 @@ class Recorder:
             now = self.now()
         return max(deadline, now - interval + 1)
 
-    def _poll(self):
+    def _poll(self, runner=None, poll_ready=None):
         last = 0
         deadline = self.now()
-        while not self.stop.is_set():
-            at = self.now()
-            self.sample(at, self.sampler())
-            self.meta["max_poll_gap_ms"] = max(self.meta["max_poll_gap_ms"], at - last)
-            last = at
-            deadline = self._pace(deadline, self.meta["poll_interval_ms"])
+        try:
+            while not self.stop.is_set():
+                at = self.now()
+                autonomous = runner is not None and self.meta["takeover_at_ms"] is None
+                # Snapshot ownership around the OS poll without holding the executor
+                # lock during user-provided callbacks.
+                owned = runner.held_keys if autonomous else set()
+                keys = set(self.sampler()) if self.sampler else set()
+                if runner is not None:
+                    if (
+                        self.backend.is_emergency_stopped()
+                        or self.backend.is_cancelled()
+                        or not self.backend.is_focused()
+                    ):
+                        self.stop.set()
+                        return
+                    if autonomous:
+                        with runner.executor.lock:
+                            if not runner.running:
+                                self.stop.set()
+                                return
+                            if getattr(self.backend, "controls_os_keys", False):
+                                keys -= owned | runner.held_keys
+                            if keys or self.takeover_event.is_set():
+                                runner.cancel()
+                                if runner.executor.residual_keys:
+                                    raise RuntimeError("unsafe takeover: residual keys")
+                                at = self.now()
+                                self.meta["takeover_at_ms"] = at
+                if runner is None or self.meta["takeover_at_ms"] is not None:
+                    self.sample(at, keys)
+                if poll_ready is not None and not poll_ready.is_set():
+                    poll_ready.set()
+                self.meta["max_poll_gap_ms"] = max(
+                    self.meta["max_poll_gap_ms"], at - last
+                )
+                last = at
+                deadline = self._pace(deadline, self.meta["poll_interval_ms"])
+        finally:
+            if poll_ready is not None:
+                poll_ready.set()
 
     def submit(self, frame, start, end):
         try:
@@ -371,6 +462,12 @@ class Recorder:
         self.origin = time.perf_counter_ns()
         outcome = "error"
         try:
+            # Preserve even a one-poll press before any policy worker can start.
+            if self.policy is not None:
+                initial = set(self.sampler()) if self.sampler else set()
+                if initial or self.takeover_event.is_set():
+                    self.meta["takeover_at_ms"] = 0
+                    self.sample(0, initial)
             if self.meta["collection_source"] == "teacher":
                 perceive = DirtmouthPerceptor()
                 with LiveRunnerV2(
@@ -384,6 +481,45 @@ class Recorder:
                     clock_ns=time.perf_counter_ns,
                 ) as runner:
                     outcome = runner.run().to_dict()
+            elif self.policy is not None and self.meta["takeover_at_ms"] is None:
+                from .live_telemetry import live_budget
+                from .vla_policy import VLAPolicy
+
+                vla = isinstance(self.policy, VLAPolicy)
+                k = self.policy.engine.config.history_k if vla else 2
+                poll_ready = Event()
+                guarded = _TakeoverGuardedPolicy(
+                    self.policy, self.takeover_event, poll_ready, self.stop
+                )
+                with LiveRunnerV2(
+                    _TeacherBackend(self, capture),
+                    live_budget(self.task) if vla else self.task,
+                    guarded,
+                    verifier=DirtmouthTaskVerifier(
+                        DirtmouthPerceptor(), independent=True
+                    ),
+                    perception=None,
+                    history_k=k,
+                    ring_capacity=max(8, k),
+                    policy_id="vla" if vla else "teacher",
+                    model_revision=self.meta["teacher_version"],
+                ) as runner:
+                    runner.start_task()
+                    poll = Thread(
+                        target=self._worker,
+                        args=(lambda: self._poll(runner, poll_ready),),
+                    )
+                    poll.start()
+                    self.stop.wait(max(0, duration_s - self.now() / 1000))
+                    runner.cancel()
+                    summary = runner.wait()
+                    if summary.residual_keys or summary.uncertain_keys:
+                        raise RuntimeError("unsafe autonomous release")
+                    outcome = (
+                        summary.to_dict()
+                        if self.meta["takeover_at_ms"] is None
+                        else ("stopped" if self.stop.is_set() else "duration")
+                    )
             else:
                 poll.start()
                 capture.start()
@@ -401,7 +537,7 @@ class Recorder:
                 duration_ms=self.now(), outcome="error" if self.errors else outcome
             )
             # Close only the recorded timeline. Never inject or infer teacher releases.
-            if self.meta["collection_source"] in ("human", "takeover"):
+            if self.meta["collection_source"] in ("human", "takeover", "dagger"):
                 self.meta["eof_released_keys"] = sorted(self.held)
                 self.sample(self.meta["duration_ms"], set())
             while writer.is_alive():
@@ -414,6 +550,41 @@ class Recorder:
         if self.errors:
             raise self.errors[0]
         return self.path
+
+
+class _TakeoverGuardedPolicy:
+    """Gate autonomous decisions until the takeover watcher completes its initial poll."""
+
+    def __init__(self, inner, takeover_event, poll_ready, stop):
+        self.inner = inner
+        self.takeover_event = takeover_event
+        self.poll_ready = poll_ready
+        self.stop = stop
+
+    def require_live_gate(self):
+        if hasattr(self.inner, "require_live_gate"):
+            self.inner.require_live_gate()
+
+    def for_session(self):
+        inner = (
+            self.inner.for_session()
+            if hasattr(self.inner, "for_session")
+            else self.inner
+        )
+        return _TakeoverGuardedPolicy(
+            inner, self.takeover_event, self.poll_ready, self.stop
+        )
+
+    def decide(self, inputs):
+        from .contracts_v2 import PolicyOutput
+
+        while not self.poll_ready.is_set() and not self.stop.is_set():
+            if self.takeover_event.is_set():
+                return PolicyOutput(None, stop_requested=True)
+            self.poll_ready.wait(0.005)
+        if self.takeover_event.is_set() or self.stop.is_set():
+            return PolicyOutput(None, stop_requested=True)
+        return self.inner.decide(inputs)
 
 
 class _TeacherBackend:
@@ -458,10 +629,12 @@ class _TeacherBackend:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Record Dirtmouth (teacher emergency stop Ctrl+Alt+F10)"
+        description="Record Dirtmouth (F9 takeover, Ctrl+Alt+F10 autonomous emergency stop)"
     )
     parser.add_argument("--validate", type=Path)
-    parser.add_argument("--mode", choices=("teacher", "human"), default="human")
+    parser.add_argument(
+        "--mode", choices=("teacher", "human", "dagger", "takeover"), default="human"
+    )
     parser.add_argument("--task", choices=list(DirtmouthTaskId), default="elderbug")
     parser.add_argument("--root", type=Path, default=Path("episodes"))
     parser.add_argument("--duration-s", type=float, default=30)
@@ -476,6 +649,12 @@ def main(argv=None):
     parser.add_argument("--parent-trajectory-id")
     parser.add_argument("--save-snapshot-id", default="unknown")
     parser.add_argument("--spawn-bucket", default="unknown")
+    parser.add_argument("--instruction-family-id")
+    parser.add_argument("--frozen-holdout", type=Path)
+    parser.add_argument("--blocked-spawn-buckets", nargs="+", default=[])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--vla-checkpoint", type=Path)
+    group.add_argument("--policy", choices=["rule"])
     args = parser.parse_args(argv)
     if args.validate:
         report = validate_dataset(args.validate)
@@ -485,15 +664,17 @@ def main(argv=None):
             hwnd=args.hwnd, window_title=None if args.hwnd else args.window_title
         )
 
+        takeover = Event()
+
         def sample():
+            if (args.policy or args.vla_checkpoint) and is_os_key_down(0x78):  # F9
+                takeover.set()
             state = sample_os_keys(task.allowed_keys, samples=1, interval_s=0.0)
             if not state["verified"]:
                 raise RuntimeError("key state unavailable")
             return state["down_keys"]
 
         with Win32Backend(hwnd, use_scancode=args.scancode) as backend:
-            if not _wait_focus(backend, args.focus_wait) or sample():
-                parser.error("focus game and release control keys")
             recorder = Recorder(
                 args.root,
                 task,
@@ -504,11 +685,21 @@ def main(argv=None):
                 maxsize=args.maxsize,
                 poll_interval_ms=args.poll_interval_ms,
                 sampler=sample,
+                takeover_event=takeover,
                 recording_session_id=args.recording_session_id,
                 parent_trajectory_id=args.parent_trajectory_id,
                 save_snapshot_id=args.save_snapshot_id,
                 spawn_bucket=args.spawn_bucket,
+                instruction_family_id=args.instruction_family_id,
+                frozen_holdout=args.frozen_holdout,
+                blocked_spawn_buckets=args.blocked_spawn_buckets,
+                policy=args.policy,
+                vla_checkpoint=args.vla_checkpoint,
             )
+            if not _wait_focus(backend, args.focus_wait) or (
+                recorder.policy is None and sample()
+            ):
+                parser.error("focus game and release control keys")
             path = recorder.run(args.duration_s)
             if args.mode == "teacher":
                 post = sample_os_keys(task.allowed_keys, samples=3, interval_s=0.02)

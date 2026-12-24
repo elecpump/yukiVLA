@@ -48,6 +48,7 @@ class MultiKeyExecutor:
 
     def __init__(self, key_backend: Callable[[str, KeyEventType], None] | None = None):
         self.key_backend = key_backend
+        self.event_clock_ms: Callable[[], int] | None = None
         self.lock = RLock()
         self.session_id = 0
         self.guard_epoch = 0
@@ -117,7 +118,9 @@ class MultiKeyExecutor:
             self.key_events.append(KeyEvent(at_ms, key, event_type, False))
             raise ExecutorError(str(exc)) from exc
         else:
-            self.key_events.append(KeyEvent(at_ms, key, event_type, ok))
+            # Live sessions timestamp completed sends. Replay keeps logical time.
+            sent_ms = self.event_clock_ms() if self.event_clock_ms else at_ms
+            self.key_events.append(KeyEvent(sent_ms, key, event_type, ok))
             if event_type == KeyEventType.KEY_UP:
                 self.uncertain_keys.discard(key)
 

@@ -63,6 +63,27 @@ SLICES = ("in_distribution", "unseen_spawn", "unseen_instruction_family", "unsee
 SPLITS = ("train", "val", "holdout")
 
 
+def resolve_instruction(task_id, family_id):
+    for registry in INSTRUCTION_FAMILIES.get(task_id, {}).values():
+        if family_id in registry:
+            return registry[family_id]
+    raise ValueError(f"unknown instruction family {family_id} for {task_id}")
+
+
+def frozen_ids(path):
+    return {e[k] for e in _frozen(path)["episodes"] for k in IDS if e.get(k)}
+
+
+def check_correction(entry, locked, blocked_spawn_buckets=()):
+    for key in IDS:
+        if entry.get(key) in locked:
+            raise ValueError(f"frozen holdout {key} collision")
+    if entry.get("instruction_family_id") in RESERVED:
+        raise ValueError("reserved holdout instruction family")
+    if entry.get("spawn_bucket") in blocked_spawn_buckets:
+        raise ValueError("blocked holdout spawn bucket")
+
+
 def read_json(path):
     return json.loads(Path(path).read_text(encoding="utf8"))
 
@@ -203,7 +224,7 @@ def _split(entries, frozen):
         for group in pool.copy():
             if len(pool) <= 2 or len(holdout) >= max(1, round(0.2 * len(entries))):
                 break
-            if all(e["collection_source"] != "dagger" for e in group):
+            if all(e["collection_source"] not in ("dagger", "takeover") for e in group):
                 holdout.extend(group)
                 pool.remove(group)
     if not holdout or len(pool) < 2:
@@ -237,7 +258,7 @@ def _check(splits):
                 if pair in seen and (key == "episode_id" or seen[pair] != split):
                     raise ValueError("leakage: " + key)
                 seen[pair] = split
-            if split == "holdout" and e["collection_source"] == "dagger":
+            if split == "holdout" and e["collection_source"] in ("dagger", "takeover"):
                 raise ValueError("dagger in holdout")
             if split != "holdout" and e["instruction_family_id"] in RESERVED:
                 raise ValueError("reserved family")

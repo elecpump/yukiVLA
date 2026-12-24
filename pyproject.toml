@@ -9,6 +9,8 @@ dependencies = ["py-trees>=2.3,<3", "opencv-python-headless>=4.10,<5", "numpy>=2
 dev = ["pytest>=8,<10"]
 
 [project.scripts]
+yukivla-hk-vla = "yukivla.hk_vla_live:main"
+yukivla-dagger-eval = "yukivla.dagger_eval:main"
 yukivla-vla-train = "yukivla.vla_train:main"
 yukivla-dataset = "yukivla.dataset_v2:main"
 yukivla-eval-offline = "yukivla.eval_offline:main"
