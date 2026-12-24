@@ -1,0 +1,421 @@
+"""Pilot splits. Paths are absolute. Keep the frozen sidecar under version control."""
+
+import argparse
+import json
+import random
+from collections import Counter, defaultdict
+from hashlib import sha256
+from itertools import combinations, pairwise
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from . import recorder
+from .hk_dirtmouth import dirtmouth_task_spec
+
+
+# Canonical recorder family IDs are task names. Each new phrase gets its own ID.
+def _families(task, train, holdout):
+    return {
+        "train": {task: dirtmouth_task_spec(task).instruction, task + ".train": train},
+        "holdout": {f"{task}.holdout.{i}": phrase for i, phrase in enumerate(holdout)},
+    }
+
+
+INSTRUCTION_FAMILIES = {
+    "elderbug": _families(
+        "elderbug",
+        "去找虫长老说话",
+        (
+            "听听虫长老怎么说",
+            "和镇上的虫长老聊几句",
+            "向虫长老打个招呼",
+            "过去跟虫长老交谈",
+        ),
+    ),
+    "bench": _families(
+        "bench",
+        "去长椅上坐坐",
+        (
+            "到镇上的长椅歇脚",
+            "找张长椅坐下来",
+            "在德特茅斯的长椅上歇一会儿",
+            "让小骑士坐上长椅",
+        ),
+    ),
+    "mapshop": _families(
+        "mapshop",
+        "读一下地图店的告示",
+        (
+            "看看地图店门前写了什么",
+            "去查看地图铺的通知",
+            "读读地图商店门口的留言",
+            "检查一下地图店外的布告",
+        ),
+    ),
+}
+RESERVED = {
+    k for families in INSTRUCTION_FAMILIES.values() for k in families["holdout"]
+}
+IDS = ("episode_id", "recording_session_id", "parent_trajectory_id")
+SLICES = ("in_distribution", "unseen_spawn", "unseen_instruction_family", "unseen_both")
+SPLITS = ("train", "val", "holdout")
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding="utf8"))
+
+
+def trajectory(entry):
+    return recorder._rows(Path(entry["path"]) / "trajectory.jsonl")
+
+
+def labels(rows):
+    """Direction at window end and every UP edge, including sub-frame pulses."""
+    for row in rows:
+        keys = set(row["held_keys"])
+        up = []
+        for event in row["events_in_window"]:
+            key = event["key"]
+            if event["event_type"] == "KEY_DOWN":
+                keys.add(key)
+                if key == "UP":
+                    up.append(event["at_ms"])
+            else:
+                keys.discard(key)
+        moves = keys & {"LEFT", "RIGHT"}
+        if len(moves) > 1:
+            raise ValueError("ambiguous recorded direction")
+        yield next(iter(moves), "STOP"), up
+
+
+def transitions(directions):
+    for i, (a, b) in enumerate(pairwise(directions), 1):
+        if a != b and a != "STOP":
+            yield i, "stop" if b == "STOP" else "reversal"
+
+
+def compute_transition_weights(rows, radius=1, boost=4.0):
+    if radius < 0 or boost <= 1:
+        raise ValueError("invalid transition weighting")
+    directions, ups = zip(*labels(rows))
+    events = list(transitions(directions))
+    critical = {i for i, _ in events} | {i for i, edges in enumerate(ups) if edges}
+    n = len(rows)
+    weights = [1.0] * n
+    for i in critical:
+        for j in range(max(0, i - radius), min(n, i + radius + 1)):
+            weights[j] = boost
+    counts = Counter(directions)
+    counts.update(
+        UP=sum(map(bool, ups)),
+        reversal=sum(k == "reversal" for _, k in events),
+        move=n - counts["STOP"],
+    )
+    return weights, counts
+
+
+def learning_curve_subsets(train, sizes=(50, 100, 200, 300), seed=42):
+    """Round-robin across tasks. Omit targets larger than the training pool."""
+    groups = defaultdict(list)
+    for e in sorted(train, key=lambda e: e["episode_id"]):
+        groups[e["task_id"]].append(e["episode_id"])
+    rng = random.Random(seed)
+    for group in groups.values():
+        rng.shuffle(group)
+    order = []
+    while len(order) < len(train):
+        order.extend(groups[t].pop() for t in sorted(groups) if groups[t])
+    return {n: order[:n] for n in sizes if 0 < n <= len(order)}
+
+
+def _entry(path):
+    report = recorder.validate_episode(path)
+    if not report["valid"]:
+        raise ValueError(report)
+    meta = read_json(path / "meta.json")
+    family, phrase = meta["instruction_family_id"], meta["instruction"]
+    if meta["task_id"] not in INSTRUCTION_FAMILIES:
+        raise ValueError("unknown task")
+    for task, families in INSTRUCTION_FAMILIES.items():
+        for registry in families.values():
+            if (family in registry or phrase in registry.values()) and (
+                task != meta["task_id"] or registry.get(family) != phrase
+            ):
+                raise ValueError("instruction family mismatch")
+    digest = sha256()
+    for name in ("meta.json", "frames.jsonl", "input_events.jsonl", "trajectory.jsonl"):
+        digest.update(sha256((path / name).read_bytes()).digest())
+    for frame in recorder._rows(path / "frames.jsonl"):
+        digest.update(sha256((path / frame["image_path"]).read_bytes()).digest())
+    return dict(
+        {k: meta[k] for k in recorder.FIELDS}, path=str(path), sha256=digest.hexdigest()
+    )
+
+
+def _groups(entries):
+    # Union by session OR parent, including transitive links.
+    parents = list(range(len(entries)))
+
+    def root(i):
+        while parents[i] != i:
+            parents[i] = parents[parents[i]]
+            i = parents[i]
+        return i
+
+    owners = {}
+    for i, e in enumerate(entries):
+        for key in IDS:
+            other = owners.setdefault((key, e[key]), i)
+            if key == "episode_id" and other != i:
+                raise ValueError("duplicate episode_id")
+            parents[root(i)] = root(other)
+    groups = defaultdict(list)
+    for i, e in enumerate(entries):
+        groups[root(i)].append(e)
+    return list(groups.values())
+
+
+def _split(entries, frozen):
+    groups = _groups(entries)
+    random.Random(42).shuffle(groups)
+    holdout, pool = [], []
+    locked = {e["episode_id"]: e for e in frozen or []}
+    for group in groups:
+        reserved = any(e["instruction_family_id"] in RESERVED for e in group)
+        if frozen is not None:
+            if any(e["episode_id"] in locked for e in group):
+                if any(locked.get(e["episode_id"]) != e for e in group):
+                    raise ValueError("frozen holdout leakage or changed episode")
+                holdout.extend(group)
+                continue
+            if reserved:
+                raise ValueError("new reserved family after freeze")
+        elif reserved:
+            holdout.extend(group)
+            continue
+        pool.append(group)
+    if frozen is not None:
+        if len(holdout) != len(frozen):
+            raise ValueError("missing frozen holdout")
+    else:
+        for group in pool.copy():
+            if len(pool) <= 2 or len(holdout) >= max(1, round(0.2 * len(entries))):
+                break
+            if all(e["collection_source"] != "dagger" for e in group):
+                holdout.extend(group)
+                pool.remove(group)
+    if not holdout or len(pool) < 2:
+        raise ValueError("need independent train, val and eligible holdout groups")
+    n = max(1, round(0.2 * len(pool)))
+    return {
+        "train": [e for group in pool[n:] for e in group],
+        "val": [e for group in pool[:n] for e in group],
+        "holdout": holdout,
+    }
+
+
+def _slice_fn(train):
+    spawns = {e["spawn_bucket"] for e in train}
+    families = {e["instruction_family_id"] for e in train}
+    return lambda e: SLICES[
+        (e["spawn_bucket"] not in spawns)
+        + 2 * (e["instruction_family_id"] not in families)
+    ]
+
+
+def _check(splits):
+    if set(splits) != set(SPLITS) or not all(splits.values()):
+        raise ValueError("invalid splits")
+    seen = {}
+    classify = _slice_fn(splits["train"])
+    for split, entries in splits.items():
+        for e in entries:
+            for key in IDS:
+                pair = key, e[key]
+                if pair in seen and (key == "episode_id" or seen[pair] != split):
+                    raise ValueError("leakage: " + key)
+                seen[pair] = split
+            if split == "holdout" and e["collection_source"] == "dagger":
+                raise ValueError("dagger in holdout")
+            if split != "holdout" and e["instruction_family_id"] in RESERVED:
+                raise ValueError("reserved family")
+            if split != "train" and e.get("slice") != classify(e):
+                raise ValueError("invalid slice")
+
+
+def detect_near_duplicates(splits, max_hamming=4, samples=3):
+    """Report the closest sampled frame pair for each flagged episode pair."""
+
+    def hashes(e):
+        rows = trajectory(e)
+        result = []
+        for i in np.linspace(0, len(rows) - 1, min(samples, len(rows)), dtype=int):
+            row = rows[i]
+            gray = cv2.imread(
+                str(Path(e["path"]) / row["image_path"]), cv2.IMREAD_GRAYSCALE
+            )
+            small = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
+            bits = np.packbits(small[:, 1:] > small[:, :-1])
+            result.append((row["frame_id"], int.from_bytes(bits.tobytes())))
+        return result
+
+    groups = {
+        s: [(e["episode_id"], hashes(e)) for e in entries]
+        for s, entries in splits.items()
+    }
+    pairs = []
+    for a, b in combinations(sorted(groups), 2):
+        for x, hx in groups[a]:
+            for y, hy in groups[b]:
+                d, i, j = min(((u ^ v).bit_count(), i, j) for i, u in hx for j, v in hy)
+                if d <= max_hamming:
+                    pairs.append(
+                        {
+                            "splits": [a, b],
+                            "episodes": [x, y],
+                            "frames": [i, j],
+                            "distance": d,
+                        }
+                    )
+    return pairs
+
+
+def _seal(entries):
+    # Slice labels are relative to the current train set, not frozen identity.
+    rows = sorted(
+        ({k: v for k, v in e.items() if k != "slice"} for e in entries),
+        key=lambda e: e["episode_id"],
+    )
+    data = {"schema_version": 2, "episodes": rows}
+    return dict(
+        data, sha256=sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
+    )
+
+
+def _frozen(path):
+    data = read_json(path)
+    if data != _seal(data["episodes"]):
+        raise ValueError("frozen holdout SHA-256 mismatch")
+    return data
+
+
+def _write(path, data, mode="w"):
+    with path.open(mode, encoding="utf8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def build_dataset_manifest(episodes_dir, output, frozen_holdout=None):
+    output = Path(output).resolve()
+    previous = read_json(output) if output.is_file() else None
+    side = (
+        Path(frozen_holdout).resolve()
+        if frozen_holdout
+        else Path(previous["holdout_manifest"])
+        if previous
+        else output.with_name("holdout_manifest.json")
+    )
+    if output == side:
+        raise ValueError("output would overwrite holdout")
+    frozen = _frozen(side) if previous or frozen_holdout or side.exists() else None
+    if previous and previous["holdout_sha256"] != frozen["sha256"]:
+        raise ValueError("frozen holdout SHA-256 changed since last build")
+    entries = [
+        _entry(p)
+        for p in sorted(Path(episodes_dir).resolve().iterdir())
+        if p.is_dir() and (p != output.parent or (p / "meta.json").exists())
+    ]
+    splits = _split(entries, frozen["episodes"] if frozen else None)
+    classify = _slice_fn(splits["train"])
+    for e in splits["val"] + splits["holdout"]:
+        e["slice"] = classify(e)
+    _check(splits)
+    seal = _seal(splits["holdout"])
+    manifest = {
+        "schema_version": 2,
+        "splits": splits,
+        "holdout_manifest": str(side),
+        "holdout_sha256": seal["sha256"],
+        "near_duplicates": detect_near_duplicates(splits),
+        "subsets": {
+            str(k): v for k, v in learning_curve_subsets(splits["train"]).items()
+        },
+    }
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if not frozen:
+        _write(side, seal, "x")
+    _write(output, manifest)
+    return manifest
+
+
+def verify_manifest(manifest, verify_files: bool = True):
+    """Always check split integrity and the frozen seal. Optionally audit episode files."""
+    m = manifest if isinstance(manifest, dict) else read_json(manifest)
+    if m["schema_version"] != 2:
+        raise ValueError("schema_version")
+    splits = m["splits"]
+    _check(splits)
+    seal = _frozen(m["holdout_manifest"])
+    if seal != _seal(splits["holdout"]) or m["holdout_sha256"] != seal["sha256"]:
+        raise ValueError("holdout SHA-256 mismatch")
+    if m["subsets"] != {
+        str(k): v for k, v in learning_curve_subsets(splits["train"]).items()
+    }:
+        raise ValueError("invalid subsets")
+    if not verify_files:
+        return m
+    for entries in splits.values():
+        for e in entries:
+            if _entry(Path(e["path"])) != {k: v for k, v in e.items() if k != "slice"}:
+                raise ValueError("episode changed")
+    if m["near_duplicates"] != detect_near_duplicates(splits):
+        raise ValueError("stale near-duplicate report")
+    return m
+
+
+def stats(manifest):
+    result = {}
+    for split, entries in manifest["splits"].items():
+        counts, weights = Counter(), Counter()
+        for e in entries:
+            w, c = compute_transition_weights(trajectory(e))
+            weights.update(w)
+            counts.update(c)
+        n = weights.total()
+        result[split] = {
+            "episodes": len(entries),
+            "frames": n,
+            "weights": weights,
+            "slices": Counter(e["slice"] for e in entries if "slice" in e),
+            "ratios": {
+                k: counts[k] / n
+                for k in ("LEFT", "RIGHT", "move", "STOP", "UP", "reversal")
+            },
+        }
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    build = sub.add_parser("build")
+    build.add_argument("episodes_dir")
+    build.add_argument("--output", required=True)
+    build.add_argument("--frozen-holdout")
+    for name in ("verify", "stats"):
+        sub.add_parser(name).add_argument("manifest")
+    args = parser.parse_args(argv)
+    if args.cmd == "build":
+        report = build_dataset_manifest(
+            args.episodes_dir, args.output, args.frozen_holdout
+        )
+    else:
+        m = verify_manifest(args.manifest)
+        report = (
+            stats(m)
+            if args.cmd == "stats"
+            else {"valid": True, "near_duplicates": m["near_duplicates"]}
+        )
+    print(json.dumps(report))
+    return 0
