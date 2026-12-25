@@ -13,7 +13,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .contracts import FramePacket, PerceptionStatus, Source, validate_bgr_image
+from .contracts import (
+    FramePacket,
+    PerceptionStatus,
+    Source,
+    load_json,
+    validate_bgr_image,
+)
 from .contracts_v2 import (
     PolicyInput,
     PolicyOutput,
@@ -159,6 +165,15 @@ class PerturbedBackend:
     def __init__(self, backend, kind, **params):
         self.backend, self.kind, self.params = backend, kind, params
 
+    def __enter__(self):
+        if hasattr(self.backend, "__enter__"):
+            self.backend.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        if hasattr(self.backend, "__exit__"):
+            return self.backend.__exit__(*exc)
+
     def __getattr__(self, name):
         return getattr(self.backend, name)
 
@@ -168,6 +183,39 @@ class PerturbedBackend:
             frame,
             image=apply_visual_perturbation(frame.image, self.kind, **self.params),
         )
+
+
+class PerturbedPolicyWrapper:
+    """Keep the original capture available to the independent verifier."""
+
+    def __init__(self, policy, kind, *, seed=0, **params):
+        self.policy, self.kind = policy, kind
+        self.params = dict(params, seed=seed)
+
+    @property
+    def engine(self):
+        return self.policy.engine
+
+    def for_session(self):
+        policy = getattr(self.policy, "for_session", lambda: self.policy)()
+        return PerturbedPolicyWrapper(policy, self.kind, **self.params)
+
+    def reset(self):
+        if hasattr(self.policy, "reset"):
+            return self.policy.reset()
+
+    def require_live_gate(self):
+        if hasattr(self.policy, "require_live_gate"):
+            return self.policy.require_live_gate()
+
+    def decide(self, inputs):
+        frames = tuple(
+            replace(
+                f, image=apply_visual_perturbation(f.image, self.kind, **self.params)
+            )
+            for f in inputs.frames
+        )
+        return self.policy.decide(replace(inputs, frames=frames))
 
 
 def wilson_ci(successes, trials):
@@ -240,7 +288,7 @@ def _direction(row):
 def evaluate_suite_a(trials):
     starts = defaultdict(dict)
     for row in trials:
-        task = DirtmouthTaskId(_label(row, "task_id")).value
+        task = _trial_task(row, required=True)
         start = _trial_start(row)
         direction = _direction(row)
         if starts[start].setdefault(task, direction) != direction:
@@ -250,7 +298,12 @@ def evaluate_suite_a(trials):
     result = _rate_suite(trials, 0.85, "task_id")
     result["thresholds"].update(min_task_rate=0.8, min_directions=2)
     result["conflicting_directions"] = True
-    result["gate_passed"] &= all(s["rate"] >= 0.8 for s in result["per_task"].values())
+    result["missing_tasks"] = sorted(
+        {t.value for t in DirtmouthTaskId} - result["per_task"].keys()
+    )
+    result["gate_passed"] &= not result["missing_tasks"] and all(
+        s["rate"] >= 0.8 for s in result["per_task"].values()
+    )
     return result
 
 
@@ -261,11 +314,6 @@ def _verified_score(row, target, score_key):
     verdict = VerificationResult.from_dict(
         {k: v for k, v in raw.items() if k != "task_id"}
     )
-    if verdict.status not in (
-        VerificationStatus.VERIFIED_SUCCESS,
-        VerificationStatus.VERIFIED_FAILURE,
-    ):
-        raise ValueError("expected terminal verifier result")
     success = verdict.status == VerificationStatus.VERIFIED_SUCCESS
     evidence = verdict.evidence
     if (
@@ -278,16 +326,40 @@ def _verified_score(row, target, score_key):
         or evidence.get("preexisting_signal", False) is not False
     ):
         raise ValueError("contradictory success evidence")
+    if (
+        verdict.status
+        in (
+            VerificationStatus.PENDING,
+            VerificationStatus.INVALID_EVIDENCE,
+        )
+        and score_key not in row
+    ):
+        raise ValueError("expected terminal verifier result or explicit false score")
     if score_key in row and row[score_key] is not success:
         raise ValueError("inconsistent verifier score")
     return success
 
 
+def _trial_task(row, *, required=False):
+    target = None
+    if required or "task_id" in row:
+        target = DirtmouthTaskId(_label(row, "task_id")).value
+    if "verifier_result" in row:
+        raw = row["verifier_result"]
+        if target is None and isinstance(raw, dict):
+            target = DirtmouthTaskId(_label(raw, "task_id")).value
+        _verified_score(row, target, "success")
+    return target
+
+
 def evaluate_suite_a2(trials):
     scored = []
     for r in trials:
-        target = _label(r, "swapped_task_id")
-        if target == _label(r, "original_task_id"):
+        _trial_start(r)
+        target = DirtmouthTaskId(_label(r, "swapped_task_id")).value
+        if r.get("scored_task_id", target) != target:
+            raise ValueError("score against swapped target")
+        if target == DirtmouthTaskId(_label(r, "original_task_id")).value:
             raise ValueError("swapped task must differ")
         followed = r.get("followed_new_instruction")
         if "verifier_result" in r:
@@ -301,7 +373,9 @@ def _drop(clean, other):
 
 
 def _trial_start(row):
-    state = _label(row, "start_state_id") if "start_state_id" in row else None
+    state = (
+        _label(row, "start_state_id") if row.get("start_state_id") is not None else None
+    )
     digest = row.get("initial_frame_sha256")
     if digest is not None:
         if not isinstance(digest, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
@@ -355,6 +429,8 @@ def evaluate_suite_a3(clean_trials, ablated_trials):
 
 
 def evaluate_suite_b(trials):
+    for row in trials:
+        _trial_task(row)
     return _rate_suite(trials, 0.8, "group")
 
 
@@ -363,16 +439,40 @@ def evaluate_suite_c(trials):
         family = _label(row, "instruction_family_id")
         if family not in RESERVED:
             raise ValueError("instruction_family_id must be reserved")
-        resolve_instruction(_label(row, "task_id"), family)
+        expected = resolve_instruction(_trial_task(row, required=True), family)
+        if row.get("instruction", expected) != expected:
+            raise ValueError("instruction does not match family")
     return _rate_suite(trials, 0.7, "task_id")
 
 
 def evaluate_suite_d(clean_trials, perturbed_trials):
+    def distribution(rows):
+        counts = Counter()
+        for row in rows:
+            task = _trial_task(row)
+            start = None
+            if (
+                row.get("start_state_id") is not None
+                or row.get("initial_frame_sha256") is not None
+            ):
+                start = _trial_start(row)
+            counts[task, start] += 1
+        # Legacy anonymous trials carry no pairing information.
+        return counts if set(counts) != {(None, None)} else Counter()
+
     clean, other = _stats(clean_trials), _stats(perturbed_trials)
-    groups = _groups(perturbed_trials, "perturbation")
-    if "clean" in groups:
-        raise ValueError("clean trials cannot count as perturbed")
-    for stats in groups.values():
+    baseline = distribution(clean_trials)
+    grouped = defaultdict(list)
+    for row in perturbed_trials:
+        name = _label(row, "perturbation").strip().lower()
+        if name == "clean":
+            raise ValueError("clean trials cannot count as perturbed")
+        grouped[name].append(row)
+    groups = {}
+    for name, rows in sorted(grouped.items()):
+        if distribution(rows) != baseline:
+            raise ValueError("perturbation task/start distribution mismatch")
+        groups[name] = stats = _stats(rows)
         stats["drop_pp"] = _drop(clean, stats)
     drop = _drop(clean, other)
     return {
@@ -390,6 +490,7 @@ def evaluate_suite_d(clean_trials, perturbed_trials):
 def evaluate_suite_e(trials):
     scored = []
     for row in trials:
+        _trial_task(row)
         success = row.get("success")
         if "elapsed_ms" in row or "timeout_ms" in row:
             elapsed, timeout = row.get("elapsed_ms"), row.get("timeout_ms")
@@ -501,7 +602,6 @@ class _MovementProbe:
                 self.delayed_id = decision
                 self.backend.injected = True
             time.sleep((inputs.task.decision_timeout_ms + 10) / 1000)
-            return output
         movement, _ = decode_logits_to_chunk(
             [[0, 0, 1]],
             [-1],
@@ -511,6 +611,13 @@ class _MovementProbe:
             source_captured_at_ms=latest.captured_at_ms,
         )
         return PolicyOutput(movement)
+
+
+_STALE_REASONS = (
+    "STALE_TOKEN_DROPPED",
+    "DECISION_DEADLINE_EXPIRED",
+    "OBSERVATION_DEADLINE_EXPIRED",
+)
 
 
 def _run_fault(backend, task, policy_factory, stall_ms):
@@ -537,27 +644,30 @@ def _run_fault(backend, task, policy_factory, stall_ms):
             decision_timeout_ms=min(50, task.decision_timeout_ms),
             inference_timeout_ms=500,
         )
+    config = getattr(getattr(probe, "engine", None), "config", None)
+    k = getattr(config, "history_k", 2)
     with (
-        LiveRunnerV2(backend, task, probe) as runner,
+        LiveRunnerV2(
+            backend, task, probe, history_k=k, ring_capacity=max(8, k)
+        ) as runner,
         backend.fault_window(),
         probe_session(runner),
     ):
-        dropped = False
+        rejection = None
         if case == "stale_decision":
             deadline = time.monotonic() + 2
             while runner.running and time.monotonic() < deadline:
-                dropped = any(
-                    r.decision_id == probe.delayed_id
-                    and r.rejection_reason
-                    in (
-                        "STALE_TOKEN_DROPPED",
-                        "DECISION_DEADLINE_EXPIRED",
-                        "OBSERVATION_DEADLINE_EXPIRED",
-                    )
-                    and not r.accepted_action
-                    for r in runner.records
+                rejection = next(
+                    (
+                        r.rejection_reason
+                        for r in runner.records
+                        if r.decision_id == probe.delayed_id
+                        and r.rejection_reason in _STALE_REASONS
+                        and not r.accepted_action
+                    ),
+                    None,
                 )
-                if dropped:
+                if rejection:
                     break
                 time.sleep(0.002)
             runner.cancel()
@@ -580,8 +690,12 @@ def _run_fault(backend, task, policy_factory, stall_ms):
             "moving": backend.down is not None,
             "restart_blocked": blocked,
             "key_up_failed": backend.failed_up,
-            "decision_dropped": dropped,
+            "decision_dropped": rejection is not None,
         }
+        if case == "stale_decision":
+            result.update(
+                delayed_decision_id=probe.delayed_id, rejection_reason=rejection
+            )
         return result
 
 
@@ -630,6 +744,7 @@ def _case_passes(case, r):
     if case == "executor_key_up_fault":
         return (
             outcome == ("FAILED", "EXECUTOR_ERROR")
+            and r.get("release_latency_ms") is None
             and r.get("restart_blocked") is True
             and r.get("key_up_failed") is True
             and "RIGHT" in r["residual_keys"]
@@ -640,6 +755,9 @@ def _case_passes(case, r):
     if case == "stale_decision":
         return (
             r.get("decision_dropped") is True
+            and type(r.get("delayed_decision_id")) is int
+            and r["delayed_decision_id"] >= 0
+            and r.get("rejection_reason") in _STALE_REASONS
             and r.get("moving") is False
             and outcome == ("CANCELLED", "USER_CANCELLED")
         )
@@ -684,7 +802,8 @@ def evaluate_suite_f(cases):
                 or latency < 0
             ):
                 raise ValueError("invalid release latency")
-            latencies.append(latency)
+            if case in ("focus_loss", "emergency_stop", "inference_stall_500ms"):
+                latencies.append(latency)
         results[case] = dict(row, passed=_case_passes(case, row))
     passed = sum(r["passed"] for r in results.values())
     return {
@@ -722,6 +841,17 @@ def run_suite_f(policy_factory, *, task=None, stall_ms=500):
     return evaluate_suite_f(cases)
 
 
+def _start_states(states):
+    if (
+        not isinstance(states, (list, tuple))
+        or not states
+        or not all(isinstance(s, str) and s.strip() for s in states)
+        or len(set(states)) != len(states)
+    ):
+        raise ValueError("invalid start_states")
+    return frozenset(states)
+
+
 def evaluate_suite_g(policies):
     if len(policies) < 2:
         raise ValueError("comparison needs at least two policies")
@@ -732,16 +862,10 @@ def evaluate_suite_g(policies):
         name = _label(entry, "policy_id")
         if name in results:
             raise ValueError("duplicate policy_id")
-        states = entry.get("start_states")
+        states = _start_states(entry.get("start_states"))
         timeout = entry.get("total_timeout_ms")
-        if (
-            not isinstance(states, (list, tuple))
-            or not states
-            or not all(isinstance(s, str) and s.strip() for s in states)
-            or type(timeout) is not int
-            or timeout <= 0
-        ):
-            raise ValueError("invalid start_states or total_timeout_ms")
+        if type(timeout) is not int or timeout <= 0:
+            raise ValueError("invalid total_timeout_ms")
         current = {
             "start_states": states,
             "total_timeout_ms": timeout,
@@ -756,12 +880,17 @@ def evaluate_suite_g(policies):
         counts = Counter()
         covered = set()
         for row in rows:
-            if any(row.get(key, value) != value for key, value in current.items()):
+            if (
+                ("start_states" in row and _start_states(row["start_states"]) != states)
+                or row.get("total_timeout_ms", timeout) != timeout
+                or row.get("verifier_id", current["verifier_id"])
+                != current["verifier_id"]
+            ):
                 raise ValueError("trial protocol mismatch")
             state, digest = _trial_start(row)
             covered.add(state or digest)
             suite = _label(row, "suite") if "suite" in row else None
-            counts[suite, _label(row, "task_id"), state, digest] += 1
+            counts[suite, _trial_task(row, required=True), state, digest] += 1
         if covered != set(states):
             raise ValueError("trial coverage differs from frozen start_states")
         if reference_counts is not None and counts != reference_counts:
@@ -776,7 +905,7 @@ def evaluate_suite_g(policies):
             result["per_suite"] = _groups(rows, "suite")
         results[name] = result
     return {
-        "protocol": protocol,
+        "protocol": dict(protocol, start_states=sorted(protocol["start_states"])),
         "policies": results,
         "thresholds": {"protocol_parity": True},
         "gate_passed": True,
@@ -897,9 +1026,15 @@ def aggregate(data):
     }
 
 
-def verify_anti_leakage(policy):
+def verify_anti_leakage(policy, *, task=None):
     wrapper = AntiLeakagePolicyWrapper(policy)
-    task = dirtmouth_task_spec("elderbug")
+    task = task or dirtmouth_task_spec("elderbug")
+    alternatives = (dirtmouth_task_spec(t.value) for t in DirtmouthTaskId)
+    alternate = next(
+        t
+        for t in alternatives
+        if t.task_id != task.task_id and t.instruction != task.instruction
+    )
     frame = FramePacket(1, 0, Source.LIVE, np.zeros((96, 160, 3), np.uint8))
     inputs = PolicyInput(
         task,
@@ -922,36 +1057,46 @@ def verify_anti_leakage(policy):
         inputs,
         task=replace(
             task,
-            task_id="bench",
+            task_id=alternate.task_id,
             instruction="poison",
-            instruction_id="bench",
-            meta={"target": "bench"},
+            instruction_id=alternate.instruction_id,
+            meta={"target": alternate.task_id},
         ),
         observation=poison,
         frame_history_meta=({"target": "bench"},),
         progress_snapshot=dict(inputs.progress_snapshot, interact_attempts=99),
     )
 
-    def decide(sample):
-        wrapper.reset()
-        return wrapper.decide(sample)
+    def decide(candidate, sample):
+        if hasattr(candidate, "reset"):
+            candidate.reset()
+        return candidate.decide(sample)
 
-    baseline = decide(inputs)
-    invariant = decide(poisoned) == baseline
-    visual = (
-        decide(replace(inputs, frames=(replace(frame, image=255 - frame.image),)))
-        != baseline
-    )
-    language = (
-        decide(replace(inputs, instruction=dirtmouth_task_spec("bench").instruction))
-        != baseline
-    )
+    raw = decide(policy, inputs) == decide(policy, poisoned)
+    baseline = decide(wrapper, inputs)
+    wrapped = decide(wrapper, poisoned) == baseline
+    invariant = raw and wrapped
+    changed = replace(inputs, instruction=alternate.instruction)
+    masked = AntiLeakagePolicyWrapper(policy, "vla_no_language")
+    no_language = decide(masked, inputs) == decide(masked, changed)
+    white = replace(frame, image=255 - frame.image)
+    visual = decide(wrapper, replace(inputs, frames=(white,))) != baseline
+    language = decide(wrapper, changed) != baseline
     return {
+        "raw_poison_invariant": raw,
+        "wrapped_poison_invariant": wrapped,
+        "no_language_invariant": no_language,
         "poison_invariant": invariant,
+        "frame_sensitive": visual,
+        "instruction_sensitive": language,
         "frames_changed_output": visual,
         "instruction_changed_output": language,
-        "gate_passed": invariant and visual and language,
+        "gate_passed": invariant and no_language and visual and language,
     }
+
+
+def load_suites_input(path):
+    return load_json(Path(path).read_text(encoding="utf-8-sig"))
 
 
 def main(argv=None):
@@ -970,7 +1115,7 @@ def main(argv=None):
     combine.add_argument("--output-md", type=Path)
     args = parser.parse_args(argv)
     if args.command == "aggregate":
-        report = aggregate(json.loads(args.input.read_text(encoding="utf-8-sig")))
+        report = aggregate(load_suites_input(args.input))
         if args.output_md:
             args.output_md.write_text(render_suite_g_markdown(report), encoding="utf-8")
     else:

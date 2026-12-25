@@ -226,7 +226,7 @@ class ProbeWorkerTimeout(TimeoutError):
 
 
 @contextmanager
-def probe_session(runner):
+def probe_session(runner, *, worker_timeout_s=2.0):
     session = None
     try:
         session = runner.start_task()
@@ -237,7 +237,7 @@ def probe_session(runner):
         finally:
             # Even a partially failed start may have launched workers.
             try:
-                runner.wait_workers(timeout=2.0)
+                runner.wait_workers(timeout=worker_timeout_s)
             except TimeoutError as exc:
                 raise ProbeWorkerTimeout(str(exc)) from exc
             except RuntimeError:
@@ -269,8 +269,10 @@ def _trial(backend, task, policy, stall_ms, on_inject):
             if inject:
                 if on_inject is not None:
                     on_inject()
-                time.sleep(stall_ms / 1000)
-                self.end_ns = runner.clock_ns()
+                target_ns = runner.clock_ns() + stall_ms * 1_000_000
+                while (now := runner.clock_ns()) < target_ns:
+                    time.sleep((target_ns - now) / 1_000_000_000)
+                self.end_ns = now
                 # The pause itself must own the successful movement releases.
                 for record in runner.records[start:]:
                     released = {
@@ -298,7 +300,9 @@ def _trial(backend, task, policy, stall_ms, on_inject):
         LiveRunnerV2(
             backend, task, probe, history_k=k, ring_capacity=max(8, k)
         ) as runner,
-        probe_session(runner) as session,
+        probe_session(
+            runner, worker_timeout_s=max(2.0, stall_ms / 1000 + 2.0)
+        ) as session,
     ):
         deadline = time.monotonic() + 2 + stall_ms / 1000
         dropped = released = False

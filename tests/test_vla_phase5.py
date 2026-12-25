@@ -127,10 +127,19 @@ def conflict(a, b):
     ) + rows(b, task_id="elderbug", initial_direction="RIGHT", start_state_id="x")
 
 
+def complete_a(a, b, c=9):
+    return conflict(a, b) + rows(
+        c, task_id="mapshop", initial_direction="RIGHT", start_state_id="x"
+    )
+
+
 def test_a():
-    assert ev.evaluate_suite_a(conflict(8, 9))["gate_passed"]
+    partial = ev.evaluate_suite_a(conflict(10, 10))
+    assert not partial["gate_passed"] and partial["missing_tasks"] == ["mapshop"]
+    full = ev.evaluate_suite_a(complete_a(8, 9))
+    assert full["gate_passed"] and not full["missing_tasks"]
     for scores in ((8, 8), (7, 10)):
-        assert not ev.evaluate_suite_a(conflict(*scores))["gate_passed"]
+        assert not ev.evaluate_suite_a(complete_a(*scores))["gate_passed"]
     for edit in (
         {"initial_direction": "LEFT"},
         {"start_state_id": "y"},
@@ -146,6 +155,7 @@ def test_a():
 def test_a2():
     data = [
         {
+            "start_state_id": "x",
             "original_task_id": "bench",
             "swapped_task_id": "elderbug",
             "followed_new_instruction": i < 8,
@@ -239,6 +249,24 @@ def test_f():
         assert not ev.aggregate({"F": tampered})["gate_passed"]
     assert cases["executor_key_up_fault"]["restart_blocked"]
     assert cases["executor_key_up_fault"]["residual_keys"] == ("RIGHT",)
+    stale = cases["stale_decision"]
+    assert (
+        stale["delayed_decision_id"] >= 0
+        and stale["rejection_reason"] in ev._STALE_REASONS
+    )
+    for edit in (
+        {"delayed_decision_id": -1},
+        {"delayed_decision_id": True},
+        {"rejection_reason": "OTHER"},
+    ):
+        assert not ev.evaluate_suite_f(dict(cases, stale_decision={**stale, **edit}))[
+            "gate_passed"
+        ]
+    cases["executor_key_up_fault"]["release_latency_ms"] = 100000
+    forged = ev.evaluate_suite_f(cases)
+    assert not forged["gate_passed"]
+    assert forged["worst_release_latency_ms"] == result["worst_release_latency_ms"]
+    cases["executor_key_up_fault"]["release_latency_ms"] = None
     cases["executor_key_up_fault"]["residual_keys"] = []
     assert not ev.evaluate_suite_f(cases)["gate_passed"]
     failed = ev.run_suite_f(Leak)
@@ -308,9 +336,10 @@ def test_cli(tmp_path, capsys):
     source.write_text(
         json.dumps(
             {
-                "A": conflict(9, 9),
+                "A": complete_a(9, 9),
                 "A2": [
                     {
+                        "start_state_id": "x",
                         "original_task_id": "bench",
                         "swapped_task_id": "elderbug",
                         "followed_new_instruction": True,
@@ -368,6 +397,7 @@ def verdict(task, success=True):
 
 def test_verifier_provenance():
     row = {
+        "start_state_id": "x",
         "original_task_id": "bench",
         "swapped_task_id": "elderbug",
         "verifier_result": verdict("elderbug"),
@@ -457,7 +487,7 @@ def test_g_actual_start_distribution():
 
 
 def test_a_hash_only():
-    data = conflict(9, 9)
+    data = complete_a(9, 9)
     for i, row in enumerate(data):
         del row["start_state_id"]
         row["initial_frame_sha256"] = ("a" if i < 10 else "A") * 64
@@ -480,6 +510,7 @@ def test_a_hash_only():
 )
 def test_a2_invalid_verdict(edit):
     row = {
+        "start_state_id": "x",
         "original_task_id": "bench",
         "swapped_task_id": "elderbug",
         "verifier_result": {**verdict("elderbug"), **edit},
@@ -490,6 +521,7 @@ def test_a2_invalid_verdict(edit):
 
 def test_a2_contradictory_boolean():
     row = {
+        "start_state_id": "x",
         "original_task_id": "bench",
         "swapped_task_id": "elderbug",
         "followed_new_instruction": False,
@@ -565,7 +597,9 @@ def test_f_worker_timeout_stops_reuse(monkeypatch, case, index):
     original = ev.LiveRunnerV2.wait_workers
 
     def wait(runner, timeout=None):
-        assert 0 < timeout <= 5
+        assert timeout == (
+            2.5 if runner.backend.case == "inference_stall_500ms" else 2.0
+        )
         original(runner, timeout)
         joined.append(runner.backend.case)
         if runner.backend.case == case:
@@ -600,3 +634,269 @@ def test_f_exception_still_joins_workers(monkeypatch, failure):
     with pytest.raises(RuntimeError, match="probe failure"):
         ev._run_fault(ev._FaultBackend("focus_loss"), TASK, factory, 500)
     assert joined == ["focus_loss"]
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["task_id", "observation", "instruction_id", "meta", "frames", "instruction", None],
+)
+def test_anti_leakage(field):
+    class Policy:
+        def decide(self, inputs):
+            data = {}
+            if field != "frames":
+                data["pixel"] = int(inputs.frames[0].image[0, 0, 0])
+            if field != "instruction":
+                data["text"] = inputs.instruction
+            if field == "observation":
+                data["seen"] = inputs.observation is not None
+            if field in ("task_id", "instruction_id", "meta"):
+                data["leak"] = getattr(inputs.task, field)
+            return PolicyOutput(None, meta=data)
+
+    report = ev.verify_anti_leakage(Policy(), task=dirtmouth_task_spec("bench"))
+    assert report["wrapped_poison_invariant"] and report["no_language_invariant"]
+    assert (
+        report["raw_poison_invariant"]
+        == report["poison_invariant"]
+        == (field in ("frames", "instruction", None))
+    )
+    assert report["frame_sensitive"] == (field != "frames")
+    assert report["instruction_sensitive"] == (field != "instruction")
+    assert report["gate_passed"] == (field is None)
+
+
+def test_mask_regression_fails_gate(monkeypatch):
+    original = ev.AntiLeakagePolicyWrapper.decide
+
+    def unmasked(self, inputs):
+        if self.policy_kind == "vla_no_language":
+            return self.policy.decide(inputs)
+        return original(self, inputs)
+
+    monkeypatch.setattr(ev.AntiLeakagePolicyWrapper, "decide", unmasked)
+    report = ev.verify_anti_leakage(factory())
+    assert not report["no_language_invariant"] and not report["gate_passed"]
+
+
+@pytest.mark.parametrize("suite", ["A", "B", "C", "D", "E", "G"])
+def test_verifier_all_trials(suite):
+    def evaluate(row):
+        if suite == "A":
+            data = complete_a(10, 10)
+            data[0] = dict(row, start_state_id="x", initial_direction="LEFT")
+            return ev.evaluate_suite_a(data)
+        if suite == "B":
+            return ev.evaluate_suite_b([dict(row, group="shift")])
+        if suite == "C":
+            return ev.evaluate_suite_c(
+                [dict(row, instruction_family_id=min(ev.RESERVED))]
+            )
+        if suite == "D":
+            return ev.evaluate_suite_d(
+                [{"task_id": "bench", "success": True}],
+                [dict(row, perturbation="brightness")],
+            )
+        if suite == "E":
+            return ev.evaluate_suite_e([dict(row, scenario="offset")])
+        data = comparison()
+        data[0]["trials"][0] = {**data[0]["trials"][0], **row}
+        if "success" not in row:
+            del data[0]["trials"][0]["success"]
+        return ev.evaluate_suite_g(data)
+
+    for status in ("PENDING", "INVALID_EVIDENCE"):
+        raw = dict(
+            verdict("bench", False),
+            status=status,
+            verified_frame_id=None,
+            verified_at_ms=None,
+        )
+        trial = {"task_id": "bench", "verifier_result": raw}
+        evaluate(dict(trial, success=False))
+        if suite in ("B", "D", "E"):
+            evaluate({"success": False, "verifier_result": raw})
+            with pytest.raises(ValueError):
+                evaluate(
+                    {"success": False, "verifier_result": dict(raw, task_id="unknown")}
+                )
+        with pytest.raises(ValueError, match="inconsistent verifier score"):
+            evaluate(dict(trial, success=True))
+        with pytest.raises(ValueError):
+            evaluate(trial)
+    for raw, score in (
+        (verdict("bench", False), True),
+        (verdict("bench"), False),
+        (verdict("elderbug"), True),
+        (dict(verdict("bench"), evidence={"target_task_id": "elderbug"}), True),
+    ):
+        with pytest.raises(ValueError):
+            evaluate({"task_id": "bench", "success": score, "verifier_result": raw})
+
+
+def test_a2_protocol():
+    row = {
+        "original_task_id": "bench",
+        "swapped_task_id": "elderbug",
+        "start_state_id": None,
+        "initial_frame_sha256": "F" * 64,
+        "followed_new_instruction": False,
+        "verifier_result": dict(verdict("elderbug", False), status="PENDING"),
+    }
+    assert not ev.evaluate_suite_a2([row])["gate_passed"]
+    for edit in (
+        {"original_task_id": "bad"},
+        {"scored_task_id": "bench"},
+        {"initial_frame_sha256": None},
+        {"start_state_id": " "},
+        {"followed_new_instruction": True},
+    ):
+        with pytest.raises(ValueError):
+            ev.evaluate_suite_a2([{**row, **edit}])
+    with pytest.raises(ValueError):
+        ev.evaluate_suite_a2(
+            [dict(row, swapped_task_id="bad", verifier_result=verdict("bad", False))]
+        )
+    del row["followed_new_instruction"]
+    with pytest.raises(
+        ValueError, match="expected terminal verifier result or explicit false score"
+    ):
+        ev.evaluate_suite_a2([row])
+
+
+def test_c_instruction():
+    row = {
+        "task_id": "bench",
+        "instruction_family_id": min(ev.RESERVED),
+        "success": True,
+    }
+    with pytest.raises(ValueError, match="instruction"):
+        ev.evaluate_suite_c([dict(row, instruction="wrong")])
+
+
+def test_d_pairing():
+    clean = {"task_id": "bench", "start_state_id": "x", "success": True}
+    trial = dict(clean, perturbation=" Brightness ")
+    assert "brightness" in ev.evaluate_suite_d([clean], [trial])["per_perturbation"]
+    for edit in (
+        {"perturbation": "CLEAN"},
+        {"perturbation": " clean "},
+        {"task_id": "elderbug"},
+        {"start_state_id": "y"},
+    ):
+        with pytest.raises(ValueError):
+            ev.evaluate_suite_d([clean], [{**trial, **edit}])
+    with pytest.raises(ValueError):
+        ev.evaluate_suite_d([clean], [trial, trial])
+    with pytest.raises(ValueError):
+        ev.evaluate_suite_d([{"success": True}], [trial])
+    with pytest.raises(ValueError):
+        ev.evaluate_suite_d(
+            [dict(clean, verifier_result=verdict("bench", False))], [trial]
+        )
+
+
+def test_d_frame_isolation():
+    class Managed(Backend):
+        def __enter__(self):
+            self.entered = True
+            return self
+
+        def __exit__(self, *exc):
+            self.closed = True
+
+    backend = Managed()
+    with ev.PerturbedBackend(backend, "brightness") as wrapped:
+        assert backend.entered and wrapped.backend is backend
+    assert backend.closed
+    frame = replace(
+        backend.capture_frame(1, 0), image=np.zeros((720, 1280, 3), np.uint8)
+    )
+    inputs = PolicyInput(TASK, TASK.instruction, frames=(frame,))
+    spy = Spy()
+    policy = ev.PerturbedPolicyWrapper(spy, "brightness", beta=20).for_session()
+    policy.decide(inputs)
+    assert np.all(spy.inputs.frames[0].image == 20)
+    assert not frame.image.any() and spy.inputs.task is inputs.task
+    policy.reset()
+    assert spy.reset_called
+    with pytest.raises(ValueError, match="offline"):
+        policy.require_live_gate()
+
+
+@pytest.mark.parametrize(
+    "kind,params",
+    [
+        ("brightness", {"alpha": math.nan}),
+        ("scale_jitter", {"scale": 0}),
+        ("scale_jitter", {"dx": math.nan}),
+        ("unknown", {}),
+    ],
+)
+def test_invalid_perturbation(kind, params):
+    with pytest.raises(ValueError):
+        ev.apply_visual_perturbation(np.zeros((10, 10, 3), np.uint8), kind, **params)
+
+
+def test_g_unordered_states():
+    data = comparison()
+    for i, entry in enumerate(data):
+        entry["start_states"] = ["y", "x"] if i % 2 else ["x", "y"]
+        entry["trials"][0].update(start_state_id="y", start_states=["y", "x"])
+    assert ev.evaluate_suite_g(data)["protocol"]["start_states"] == ["x", "y"]
+    for entry in data:
+        entry["start_states"] = ["y", "x", "x"]
+    with pytest.raises(ValueError):
+        ev.evaluate_suite_g(data)
+
+
+@pytest.mark.parametrize("extra", ['"success":false', '"extra":NaN', '"extra":1e999'])
+def test_strict_cli(tmp_path, extra):
+    path = tmp_path / "input.json"
+    path.write_text('{"B":[{"group":"shift","success":true,' + extra + "}]}")
+    with pytest.raises(ValueError):
+        ev.main(["aggregate", "--input", str(path)])
+
+
+def test_stale_forces_movement():
+    class Stopped:
+        def decide(self, inputs):
+            chunk, _ = ev.decode_logits_to_chunk(
+                [[1, 0, 0]],
+                [-1],
+                task=inputs.task,
+                decision_id=3,
+                source_frame_id=1,
+                source_captured_at_ms=0,
+            )
+            assert not chunk.steps[0].hold_keys
+            return PolicyOutput(chunk)
+
+    probe = ev._MovementProbe(Stopped(), ev._FaultBackend("stale_decision"))
+    inputs = PolicyInput(
+        replace(TASK, decision_timeout_ms=10),
+        TASK.instruction,
+        frames=(Backend().capture_frame(1, 0),),
+        progress_snapshot={"decision_id": 3},
+    )
+    assert probe.decide(inputs).action_chunk.steps[0].hold_keys == ("RIGHT",)
+    assert probe.delayed_id == 3
+
+
+def test_fault_history_and_stall_timeout(monkeypatch):
+    joined = []
+    wait = ev.LiveRunnerV2.wait_workers
+
+    def track(runner, timeout=None):
+        joined.append((runner.history_k, runner.ring_capacity, timeout))
+        return wait(runner, timeout)
+
+    def long_history():
+        return VLAPolicy(
+            LinearStubVLAEngine(VLAConfig(backend="linear_stub", history_k=10))
+        )
+
+    monkeypatch.setattr(ev.LiveRunnerV2, "wait_workers", track)
+    for case in ("focus_loss", "inference_stall_500ms"):
+        ev._run_fault(ev._FaultBackend(case), TASK, long_history, 750)
+    assert joined == [(10, 10, 2.0), (10, 10, 2.75)]
