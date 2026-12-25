@@ -164,7 +164,7 @@ def validate_episode(path):
             if not last <= at <= meta["duration_ms"]:
                 errors.append("event timing")
             last = at
-            if e["source"] not in ("human", "teacher", "takeover") or not key:
+            if e["source"] not in ("human", "teacher", "takeover", "policy") or not key:
                 errors.append("event source/key")
             if kind == "KEY_DOWN" and key not in down:
                 down.add(key)
@@ -351,6 +351,7 @@ class Recorder:
                 autonomous = runner is not None and self.meta["takeover_at_ms"] is None
                 # Snapshot ownership around the OS poll without holding the executor
                 # lock during user-provided callbacks.
+                event_idx = len(runner.key_events) if autonomous else 0
                 owned = runner.held_keys if autonomous else set()
                 keys = set(self.sampler()) if self.sampler else set()
                 if runner is not None:
@@ -367,7 +368,14 @@ class Recorder:
                                 self.stop.set()
                                 return
                             if getattr(self.backend, "controls_os_keys", False):
-                                keys -= owned | runner.held_keys
+                                keys -= (
+                                    owned
+                                    | runner.held_keys
+                                    | {
+                                        e.key
+                                        for e in runner.executor.key_events[event_idx:]
+                                    }
+                                )
                             if keys or self.takeover_event.is_set():
                                 runner.cancel()
                                 if runner.executor.residual_keys:
@@ -458,6 +466,7 @@ class Recorder:
         writer = Thread(target=self._worker, args=(self._writer,))
         capture = Thread(target=self._worker, args=(self._capture,))
         poll = Thread(target=self._worker, args=(self._poll,))
+        runner = None
         writer.start()
         self.origin = time.perf_counter_ns()
         outcome = "error"
@@ -530,6 +539,11 @@ class Recorder:
             self.stop.set()
             with self.condition:
                 self.condition.notify_all()
+            if runner is not None:
+                try:
+                    runner.wait_workers(timeout=5.0)
+                except (TimeoutError, RuntimeError) as exc:
+                    self.errors.append(exc)
             for thread in (poll, capture):
                 if thread.ident is not None:
                     thread.join()
@@ -622,7 +636,9 @@ class _TeacherBackend:
                 "at_ms": self.rec.now(),
                 "key": key,
                 "event_type": event_type,
-                "source": "teacher",
+                "source": "teacher"
+                if self.rec.meta["collection_source"] == "teacher"
+                else "policy",
             }
         )
 

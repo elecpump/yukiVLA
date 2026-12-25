@@ -95,6 +95,9 @@ class _SessionV2:
     done: Event = field(default_factory=Event)
     new_frame: Event = field(default_factory=Event)
     cancel: Event = field(default_factory=Event)
+    captured_count: int = 0
+    first_capture_at_ms: int | None = None
+    last_capture_at_ms: int | None = None
     decision_counter: int = 0
     last_dispatched_frame_id: int = 0
     last_committed_token: DecisionToken | None = None
@@ -155,6 +158,18 @@ class LiveRunnerV2:
         self._session: _SessionV2 | None = None
         self._closed = False
         atexit.register(self.close)
+
+    @property
+    def capture_stats(self):
+        with self.executor.lock:
+            session = self._session
+            if session is None:
+                return None
+            return {
+                "captured_frames": session.captured_count,
+                "first_capture_ms": session.first_capture_at_ms,
+                "last_capture_ms": session.last_capture_at_ms,
+            }
 
     def _now(self, session: _SessionV2) -> int:
         return max(0, (self.clock_ns() - session.origin_ns) // 1_000_000)
@@ -291,6 +306,15 @@ class LiveRunnerV2:
     def _pause_stale_locked(self, session: _SessionV2, clock_ms: int, warning: str,
                             frame: FramePacket | None = None) -> None:
         start_idx = len(self.executor.key_events)
+        inference_start = session.inflight_inference_start_ms
+        active = session.active_chunk
+        deadline = None
+        if active and warning == "ACTION_DEADLINE_EXPIRED":
+            deadline = active.committed_at_ms + session.task.action_timeout_ms
+        elif active and warning == "DECISION_DEADLINE_EXPIRED":
+            deadline = active.token.source_captured_at_ms + session.task.decision_timeout_ms
+        elif warning == "OBSERVATION_DEADLINE_EXPIRED":
+            deadline = (session.last_sample_captured_at_ms or 0) + session.task.observation_timeout_ms
         aborted = self.executor.pause_stale(clock_ms)
         session.aborted_tap_count += aborted
         session.active_chunk = None
@@ -304,6 +328,8 @@ class LiveRunnerV2:
         self._append_record(session, clock_ms, emitted_start=start_idx, warnings=(warning,),
                             source_frame_ids=(frame.frame_id,) if frame else (),
                             source_capture_times=(frame.captured_at_ms,) if frame else (),
+                            inference_start_ms=inference_start if warning == "INFERENCE_DEADLINE_EXPIRED" else None,
+                            valid_until_ms=deadline,
                             rejection_reason="PERCEPTION_FAILED" if frame else None)
 
     def _check_controls_locked(self, session: _SessionV2, clock_ms: int) -> bool:
@@ -503,6 +529,10 @@ class LiveRunnerV2:
                     if not self._active(session):
                         return
                     now = self._now(session)
+                    if not session.captured_count:
+                        session.first_capture_at_ms = captured_at
+                    session.captured_count += 1
+                    session.last_capture_at_ms = captured_at
                     previous = session.last_sample_captured_at_ms or 0
                     if (self.executor.guard_state == ExecutorGuardState.ARMED
                             and now >= previous + session.task.observation_timeout_ms):
@@ -605,6 +635,12 @@ class LiveRunnerV2:
 
             # Independent TaskVerifier has sole authority for SUCCESS/VERIFIED_FAILURE.
             if verifier_result is not None:
+                if verifier_result.status == VerificationStatus.INVALID_EVIDENCE:
+                    self._pause_stale_locked(
+                        session, now, verifier_result.reason or "INVALID_EVIDENCE",
+                        source_samples[-1].frame if source_samples else None,
+                    )
+                    return False
                 if verifier_result.status == VerificationStatus.VERIFIED_SUCCESS:
                     self._finish_locked(
                         session, now, OutcomeStatus.SUCCESS,

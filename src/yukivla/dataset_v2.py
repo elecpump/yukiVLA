@@ -170,9 +170,26 @@ def _entry(path):
         digest.update(sha256((path / name).read_bytes()).digest())
     for frame in recorder._rows(path / "frames.jsonl"):
         digest.update(sha256((path / frame["image_path"]).read_bytes()).digest())
-    return dict(
+    entry = dict(
         {k: meta[k] for k in recorder.FIELDS}, path=str(path), sha256=digest.hexdigest()
     )
+    if "takeover_at_ms" in meta:
+        entry["takeover_at_ms"] = meta["takeover_at_ms"]
+    return entry
+
+
+def _match_schema(current, saved):
+    # Old v2 entries already bind meta.json via sha256. Preserve their frozen shape.
+    if "takeover_at_ms" not in saved:
+        current.pop("takeover_at_ms", None)
+    return current
+
+
+def audit_entries(entries):
+    for e in entries:
+        actual = _match_schema(_entry(Path(e["path"])), e)
+        if actual != {k: v for k, v in e.items() if k != "slice"}:
+            raise ValueError("episode changed")
 
 
 def _groups(entries):
@@ -207,6 +224,8 @@ def _split(entries, frozen):
         reserved = any(e["instruction_family_id"] in RESERVED for e in group)
         if frozen is not None:
             if any(e["episode_id"] in locked for e in group):
+                for entry in group:
+                    _match_schema(entry, locked.get(entry["episode_id"], {}))
                 if any(locked.get(e["episode_id"]) != e for e in group):
                     raise ValueError("frozen holdout leakage or changed episode")
                 holdout.extend(group)
@@ -387,9 +406,7 @@ def verify_manifest(manifest, verify_files: bool = True):
     if not verify_files:
         return m
     for entries in splits.values():
-        for e in entries:
-            if _entry(Path(e["path"])) != {k: v for k, v in e.items() if k != "slice"}:
-                raise ValueError("episode changed")
+        audit_entries(entries)
     if m["near_duplicates"] != detect_near_duplicates(splits):
         raise ValueError("stale near-duplicate report")
     return m

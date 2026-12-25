@@ -1,6 +1,7 @@
 """Weighted behavior cloning, validation selection and explicit sealed evaluation."""
 
 import argparse
+import itertools
 import json
 import math
 import random
@@ -12,6 +13,14 @@ import numpy as np
 
 from . import dataset_v2 as ds
 from . import eval_offline
+from .contracts import FramePacket, Source
+from .contracts_v2 import VerificationInput
+from .hk_dirtmouth import (
+    DirtmouthPerceptor,
+    DirtmouthTaskId,
+    DirtmouthTaskVerifier,
+    dirtmouth_task_spec,
+)
 from .vla_action import build_vla_samples
 from .vla_model import (
     LinearStubVLAEngine,
@@ -22,12 +31,6 @@ from .vla_model import (
     save_vla_checkpoint,
 )
 from .vla_policy import VLAPolicy
-
-
-def _audit(entries):
-    for e in entries:
-        if ds._entry(Path(e["path"])) != {k: v for k, v in e.items() if k != "slice"}:
-            raise ValueError("episode changed")
 
 
 def _batch(samples):
@@ -97,7 +100,7 @@ def train_bc(
     # The default full-file audit would read frozen episodes during selection.
     m = ds.verify_manifest(manifest, verify_files=False)
     for split in ("train", "val"):
-        _audit(m["splits"][split])
+        ds.audit_entries(m["splits"][split])
     config = replace(
         config, manifest_holdout_sha256=m["holdout_sha256"], offline_gate_passed=False
     )
@@ -109,6 +112,10 @@ def train_bc(
         subset_size=subset_size,
         verify_files=False,
     )
+    if not samples:
+        raise ValueError(
+            "no supervised training samples in the selected split or subset"
+        )
     rng = random.Random(seed)
     if config.backend == "linear_stub":
         engine = LinearStubVLAEngine(config, seed)
@@ -162,6 +169,28 @@ def train_bc(
     return metrics
 
 
+def _wrong_targets(entry):
+    # Supply a completed interaction so the verifier must discriminate the goal.
+    wrong = [dirtmouth_task_spec(t) for t in DirtmouthTaskId if t != entry["task_id"]]
+    rows = ds.trajectory(entry)
+    for previous, row in itertools.pairwise(rows):
+        t = row["capture_start_ms"]
+        image = cv2.imread(str(Path(entry["path"]) / row["image_path"]))
+        frame = FramePacket(row["frame_id"], t, Source.REPLAY, image)
+        for task in wrong:
+            yield VerificationInput(
+                task,
+                t,
+                frame,
+                context={
+                    "session_id": entry["episode_id"],
+                    "interact_attempts": 1,
+                    "last_tap_frame_id": previous["frame_id"],
+                    "last_tap_completed_at_ms": previous["capture_start_ms"],
+                },
+            )
+
+
 def evaluate_holdout_gate(manifest, checkpoint):
     path = Path(checkpoint)
     config = read_vla_checkpoint_config(path)
@@ -175,10 +204,14 @@ def evaluate_holdout_gate(manifest, checkpoint):
     # Reserve the evaluation before accessing any frozen episode. Fail closed on interruption.
     with gate.open("x", encoding="utf8") as f:
         json.dump({"status": "started", "offline_gate_passed": False}, f)
-    _audit(m["splits"]["holdout"])
+    ds.audit_entries(m["splits"]["holdout"])
     report = eval_offline.evaluate_manifest_split(
         m,
         split="holdout",
+        verifier=DirtmouthTaskVerifier(DirtmouthPerceptor(), independent=True),
+        negatives_by_episode={
+            e["episode_id"]: _wrong_targets(e) for e in m["splits"]["holdout"]
+        },
         predictor=policy,
         history=config.history_k,
         horizon=config.horizon_h,
@@ -186,7 +219,15 @@ def evaluate_holdout_gate(manifest, checkpoint):
     overall = report["overall"]
     gates = overall["gates"]
     passed = (
-        overall.get("direction_macro_f1") is not None
+        set(overall.get("present_directions", ())) == {"LEFT", "RIGHT", "STOP"}
+        and overall["wrong_task_checks"] > 0
+        and gates.get("up_event_f1") is True
+        and gates.get("stop_event_recall") is True
+        and gates.get("false_interact_rate") is True
+        and (
+            not overall["reversal_support"]
+            or gates.get("reversal_event_recall") is True
+        )
         and gates.get("direction_macro_f1") is True
         and all(v is None or v is True for v in gates.values())
         and overall["illegal_action_count"] == overall["wrong_task_success_count"] == 0

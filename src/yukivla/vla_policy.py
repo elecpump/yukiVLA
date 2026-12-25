@@ -2,6 +2,7 @@
 
 from copy import copy
 
+from .contracts import Source
 from .contracts_v2 import PolicyInput, PolicyOutput
 from .vla_action import decode_logits_to_chunk, format_vla_instruction
 
@@ -25,6 +26,8 @@ class VLAPolicy:
     def reset(self):
         self.engine.reset_cache()
         self._previous = None
+        self._last_encoded_frame = None
+        self._history = ()
         self._telemetry = {}
 
     @property
@@ -40,6 +43,18 @@ class VLAPolicy:
         t = latest.captured_at_ms
         session = inputs.progress_snapshot.get("session_id")
         instruction = format_vla_instruction(inputs.instruction)
+        last = self._last_encoded_frame
+        if (
+            cfg.history_k > 1
+            and latest.source == Source.LIVE
+            and last is not None
+            and last.source == Source.LIVE
+            and self._previous[1:] == (session, instruction)
+            and latest.frame_id > last.frame_id
+            and 0 < t - last.captured_at_ms <= inputs.task.observation_timeout_ms
+            and (len(frames) < cfg.history_k or frames[-2].frame_id > last.frame_id)
+        ):
+            frames = (*self._history, latest)
         ids = tuple((f.frame_id, f.captured_at_ms) for f in frames)
         ids = (ids[0],) * (cfg.history_k - len(ids)) + ids
         reset = self._previous is None
@@ -57,6 +72,8 @@ class VLAPolicy:
             [f.image for f in frames], instruction, reset_cache=reset
         )
         self._previous = ids, session, instruction
+        self._last_encoded_frame = latest
+        self._history = tuple(frames[1 - cfg.history_k :]) if cfg.history_k > 1 else ()
         self._telemetry = telemetry
         chunk, info = decode_logits_to_chunk(
             d,

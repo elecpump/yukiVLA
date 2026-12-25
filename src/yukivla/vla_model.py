@@ -201,11 +201,13 @@ class SmolVLM2VLAEngine:
             lora_alpha=config.lora_alpha,
             target_modules=r"text_model\.layers\.\d+\.(self_attn|mlp)\.(q|k|v|o|gate|up|down)_proj",
         )
-        self.model = get_peft_model(base, adapter, autocast_adapter_dtype=False)
+        self.model = get_peft_model(base, adapter, autocast_adapter_dtype=True)
         self.base = base
         base.vision_model.requires_grad_(not config.freeze_vision)
+        if not config.freeze_vision:
+            base.vision_model.float()
         self.action_head = ActionHead(base.config.text_config.hidden_size, config).to(
-            "cuda", torch.bfloat16
+            "cuda", torch.float32
         )
         self.optimizer = None
         self.reset_cache()
@@ -242,12 +244,12 @@ class SmolVLM2VLAEngine:
             return_tensors="pt",
         )
 
-    def _vision(self, data):
+    def _vision(self, data, images=slice(None)):
         import torch
 
         return self.base.get_image_features(
-            data.pixel_values.to("cuda", torch.bfloat16),
-            data.pixel_attention_mask.cuda(),
+            data.pixel_values[:, images].to("cuda", torch.bfloat16),
+            data.pixel_attention_mask[:, images].cuda(),
         )
 
     def _language(self, tokens, features):
@@ -261,16 +263,18 @@ class SmolVLM2VLAEngine:
         ).last_hidden_state[:, -1]
 
     def _head(self, hidden):
-        out = self.action_head(hidden).float().reshape(len(hidden), -1, 4)
+        out = self.action_head(hidden.float()).reshape(len(hidden), -1, 4)
         return out[:, :, :3], out[:, :, 3]
 
     def forward(self, frames, instructions):
+        import torch
+
         data = self._process(frames, instructions, self.config.history_k)
-        return self._head(
-            self._language(
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            hidden = self._language(
                 (data.input_ids.cuda(), data.attention_mask.cuda()), self._vision(data)
             )
-        )
+        return self._head(hidden)
 
     def train_step(
         self,
@@ -321,6 +325,12 @@ class SmolVLM2VLAEngine:
         if not torch.isfinite(loss):
             raise ValueError("nonfinite loss")
         loss.backward()
+        params = [p for group in self.optimizer.param_groups for p in group["params"]]
+        if not torch.stack(
+            [torch.isfinite(p.grad).all() for p in params if p.grad is not None]
+        ).all():
+            raise ValueError("nonfinite gradients")
+        torch.nn.utils.clip_grad_norm_(params, max_norm=1.0, error_if_nonfinite=True)
         if self.config.offline_gate_passed:
             self._state.config = replace(self.config, offline_gate_passed=False)
         self.optimizer.step()
@@ -340,7 +350,7 @@ class SmolVLM2VLAEngine:
             )
         ):
             self.reset_cache()
-        hit = bool(self.cache)
+        hit = self.config.history_k > 1 and bool(self.cache)
         if self.model.training:
             self.model.eval()
         with torch.inference_mode():
@@ -350,8 +360,11 @@ class SmolVLM2VLAEngine:
             if not hit:
                 self.tokens = data.input_ids.cuda(), data.attention_mask.cuda()
             ready = perf_counter()
-            features = self._vision(data)
-            self.cache.extend(features.unbind(0))
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                # Fixed ViT batch shape avoids BF16 rounding differences on cold windows.
+                for i in range(data.pixel_values.shape[1]):
+                    features = self._vision(data, slice(i, i + 1))
+                    self.cache.extend(features.unbind(0))
             # Retain the actual overlap, even if the capture backend reuses buffers.
             self.window = (
                 (*self.window[1:], window[-1].copy())
@@ -379,6 +392,18 @@ def read_vla_checkpoint_config(path):
     )
 
 
+def validate_weights(weights):
+    import torch
+
+    if not weights or not all(
+        isinstance(t, torch.Tensor)
+        and t.dtype in (torch.float32, torch.bfloat16)
+        and torch.isfinite(t).all()
+        for t in weights.values()
+    ):
+        raise ValueError("invalid checkpoint weights")
+
+
 def save_vla_checkpoint(engine, path):
     path = Path(path)
     if (path / "holdout_gate.json").exists():
@@ -388,7 +413,14 @@ def save_vla_checkpoint(engine, path):
         np.savez(path / "stub_weights.npz", weights=engine.weights)
     else:
         import torch
+        from peft import get_peft_model_state_dict
 
+        validate_weights(
+            get_peft_model_state_dict(engine.model, save_embedding_layers=False)
+        )
+        validate_weights(engine.action_head.state_dict())
+        if not engine.config.freeze_vision:
+            validate_weights(engine.base.vision_model.state_dict())
         engine.model.save_pretrained(path / "adapter", save_embedding_layers=False)
         torch.save(engine.action_head.state_dict(), path / "action_head.pt")
         if not engine.config.freeze_vision:
@@ -422,13 +454,6 @@ def load_vla_checkpoint(path, *, require_live_gate=False):
     meta = json.loads((adapter / "adapter_config.json").read_text(encoding="utf8"))
     state = load_file(adapter / "adapter_model.safetensors")
     head = torch.load(path / "action_head.pt", weights_only=True, map_location="cpu")
-
-    def validate_weights(weights):
-        if not all(
-            t.dtype == torch.bfloat16 and torch.isfinite(t).all()
-            for t in weights.values()
-        ):
-            raise ValueError("invalid BF16 checkpoint weights")
 
     validate_weights(state)
     validate_weights(head)

@@ -14,10 +14,12 @@ from yukivla import eval_offline as ev
 from yukivla import vla_train
 from yukivla.contracts import FramePacket, OutcomeStatus, PerceptionStatus, Source
 from yukivla.contracts_v2 import (
+    DecisionToken,
     PolicyInput,
     SceneObservation,
     validate_chunk_against_task,
 )
+from yukivla.executor_v2 import MultiKeyExecutor
 from yukivla.hk_dirtmouth import (
     DirtmouthPerceptor,
     DirtmouthTaskVerifier,
@@ -64,7 +66,12 @@ def test_blackwell(tmp_path):
     engine = SmolVLM2VLAEngine(VLAConfig())
     frames = [packet(i) for i in range(3)]
     batch = [[x.image for x in frames[:2]], [x.image for x in frames[1:]]]
-    for _ in range(2):
+    norm = engine.action_head[0].weight
+    adapter = next(p for n, p in engine.model.named_parameters() if "lora_B" in n)
+    assert norm.dtype == adapter.dtype == torch.float32
+    before = norm.detach().clone(), adapter.detach().clone()
+    losses = []
+    for _ in range(3):
         loss = engine.train_step(
             batch,
             ["Walk left", TASK.instruction],
@@ -73,10 +80,13 @@ def test_blackwell(tmp_path):
             np.ones((2, 4)),
             np.ones(2),
         )
+        losses.append(loss)
         assert np.isfinite(loss)
         grads = [p.grad for n, p in engine.model.named_parameters() if "lora_B" in n]
-        assert grads and all(g.dtype == torch.bfloat16 for g in grads)
+        assert grads and all(g.dtype == torch.float32 for g in grads)
         assert torch.stack([g.abs().max() for g in grads]).max() > 0
+    assert losses[-1] < losses[0]
+    assert not torch.equal(before[0], norm) and not torch.equal(before[1], adapter)
     save_vla_checkpoint(engine, tmp_path)
     expected = engine.predict_step(batch[0], TASK.instruction)[0]
     del engine
@@ -99,8 +109,12 @@ def test_blackwell(tmp_path):
         )
         validate_chunk_against_task(result.action_chunk, TASK)
         assert policy.last_telemetry["cache_hit"] == bool(i)
-    cached = policy.engine.predict_step(batch[1], TASK.instruction, reset_cache=True)
-    assert not cached[2]["cache_hit"]
+    policy.engine.predict_step(batch[0], TASK.instruction, reset_cache=True)
+    cached = policy.engine.predict_step(batch[1], TASK.instruction)
+    cold = policy.engine.predict_step(batch[1], TASK.instruction, reset_cache=True)
+    assert cached[2]["cache_hit"] and not cold[2]["cache_hit"]
+    for a, b in zip(cached[:2], cold[:2]):
+        np.testing.assert_array_equal(a, b)
     for window in [[packet(3).image], [packet(5).image, packet(6).image]]:
         actual = policy.engine.predict_step(window, TASK.instruction)
         cold = policy.engine.predict_step(window, TASK.instruction, reset_cache=True)
@@ -115,6 +129,11 @@ def test_blackwell(tmp_path):
         np.ones((2, 4)),
         np.ones(2),
     )
+    single = loaded.for_session()
+    single._state = replace(loaded._state, config=replace(loaded.config, history_k=1))
+    single.reset_cache()
+    for image in batch[0]:
+        assert not single.predict_step([image], TASK.instruction)[2]["cache_hit"]
     assert not policy.engine.config.offline_gate_passed
     save_vla_checkpoint(loaded, tmp_path / "continued")
     assert not load_vla_checkpoint(tmp_path / "continued").config.offline_gate_passed
@@ -161,6 +180,7 @@ def test_codec():
             chunk, info = decode(d, [0, -1, 1, 2], max_commit_steps=2)
             assert chunk.max_commit_steps == 2
             assert chunk.steps[0].taps[0].release_held_first and not chunk.steps[1].taps
+            assert not chunk.steps[0].hold_keys
             times = [step.valid_until_ms for step in chunk.steps]
             assert times == sorted(times) and 100 < times[0] <= times[-1] <= 600
             assert all(len(step.hold_keys) <= 1 for step in chunk.steps)
@@ -178,6 +198,50 @@ def test_codec():
             decode(d, u, max_commit_steps=cap)
     with pytest.raises(ValueError):
         format_vla_instruction("  ")
+
+
+@pytest.mark.parametrize("delay", [65, 110])
+@pytest.mark.parametrize("taps", [(True, False), (False, True), (True, True)])
+def test_delayed_two_step_taps(delay, taps):
+    chunk, _ = decode(
+        [[0, 0, 1]] * 2, [1 if tap else -1 for tap in taps], max_commit_steps=2
+    )
+    executor = MultiKeyExecutor()
+    sid, epoch, generation = executor.start_session()
+    token = DecisionToken(sid, epoch, 9, 4, 100, generation)
+    first, second = chunk.steps
+    assert second.valid_until_ms <= 100 + TASK.action_timeout_ms
+    # Simulate the watchdog advancing slightly after step zero expires.
+    for step, tap, start in zip(
+        (first, second), taps, (100 + delay, first.valid_until_ms + 10), strict=True
+    ):
+        active = executor.apply_action(token, step, TASK, start)
+        assert len(active) == int(tap)
+        if tap:
+            due = start + TASK.default_tap_hold_ms
+            assert due <= step.valid_until_ms
+            assert len(executor.complete_due_taps(due)) == 1
+    assert [e.type for e in executor.key_events if e.key == "UP"] == [
+        "KEY_DOWN",
+        "KEY_UP",
+    ] * sum(taps)
+
+
+def test_empty_dagger_training(tmp_path, monkeypatch):
+    root, path = pilot(tmp_path)
+    for entry in ds.read_json(path)["splits"]["train"]:
+        meta = Path(entry["path"]) / "meta.json"
+        data = ds.read_json(meta)
+        data.update(collection_source="dagger", takeover_at_ms=None)
+        meta.write_text(json.dumps(data), encoding="utf8")
+    manifest = ds.build_dataset_manifest(root, path)
+    output = tmp_path / "training"
+    monkeypatch.setattr(
+        vla_train, "LinearStubVLAEngine", lambda *_: pytest.fail("engine initialized")
+    )
+    with pytest.raises(ValueError, match="no supervised training samples"):
+        vla_train.train_bc(manifest, output, STUB)
+    assert not output.exists()
 
 
 def test_samples(tmp_path):
@@ -283,10 +347,17 @@ def test_config_and_corruption(tmp_path):
 @pytest.mark.parametrize("easy", [False, True])
 def test_pipeline(tmp_path, monkeypatch, capsys, easy):
     if easy:
-        sample = Recorder.sample
-        monkeypatch.setattr(
-            Recorder, "sample", lambda self, at, keys: sample(self, at, set())
-        )
+        submit = Recorder.submit
+
+        def colored(self, frame, start, end):
+            # Distinct visual cues for approach, reversal, stop and prompt.
+            image = frame.image.copy()
+            image[:, :, 0 if start < 200 else 1 if start == 200 else 2] = 240
+            if start == 300:
+                image[:18] = 255
+            submit(self, replace(frame, image=image), start, end)
+
+        monkeypatch.setattr(Recorder, "submit", colored)
     _, manifest = pilot(tmp_path)
     out = tmp_path / "training"
     best = out / "best"
@@ -300,13 +371,38 @@ def test_pipeline(tmp_path, monkeypatch, capsys, easy):
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "open", guarded)
-        metrics = vla_train.train_bc(manifest, out, STUB, epochs=2, lr=0.2)
+        metrics = vla_train.train_bc(
+            manifest, out, STUB, epochs=20 if easy else 2, lr=0.05 if easy else 0.2
+        )
     assert metrics == ds.read_json(out / "train_metrics.json")
     assert not read_vla_checkpoint_config(best).offline_gate_passed
     report = vla_train.evaluate_holdout_gate(manifest, best)
-    assert report["offline_gate_passed"] is easy
+    assert report["overall"]["wrong_task_checks"] > 0
+    assert report["offline_gate_passed"] is easy, report["overall"]
     assert read_vla_checkpoint_config(best).offline_gate_passed is easy
     assert report == ds.read_json(best / "holdout_gate.json")
+    if easy:
+        assert report["overall"]["reversal_support"] > 0
+        for name in ("up_event_f1", "stop_event_recall", "present_directions"):
+            altered = json.loads(json.dumps(report))
+            overall = altered["overall"]
+            if name == "present_directions":
+                overall[name] = ["LEFT", "STOP"]
+            else:
+                overall[name] = overall["gates"][name] = None
+            other = out / name
+            model = load_vla_checkpoint(best)
+            model.config = replace(model.config, offline_gate_passed=False)
+            save_vla_checkpoint(model, other)
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    ev,
+                    "evaluate_manifest_split",
+                    lambda *a, result=altered, **kw: result,
+                )
+                assert not vla_train.evaluate_holdout_gate(manifest, other)[
+                    "offline_gate_passed"
+                ]
     with pytest.raises(ValueError):
         vla_train.evaluate_holdout_gate(manifest, best)
     policy = VLAPolicy(load_vla_checkpoint(best))

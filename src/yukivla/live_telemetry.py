@@ -51,12 +51,20 @@ def vram_summary(samples):
 
 
 def compute_live_telemetry(
-    records, key_events, summary, task, *, policy_telemetries=(), vram_samples_mib=()
+    records,
+    key_events,
+    summary,
+    task,
+    *,
+    capture_stats=None,
+    policy_telemetries=(),
+    vram_samples_mib=(),
 ):
     frames = set()
     decisions = []
     commits = []
     releases = []
+    completed = set()
     stale = 0
     for row in records:
         clock = _get(row, "clock_ms")
@@ -79,23 +87,48 @@ def compute_live_telemetry(
         )
         if attempt:
             decisions.append(clock)
-            stale += reason.endswith("_DEADLINE_EXPIRED") or reason in (
+            stale += expired or reason in (
+                "CHUNK_EXPIRED",
+                "ACTION_EXPIRED",
+                "UNAUTHORIZED_TOKEN",
                 "STALE_TOKEN_DROPPED",
                 "OUT_OF_ORDER_DECISION_DROPPED",
             )
             if accepted and times:
                 commits.append(clock - times[-1])
         if (
+            _get(row, "outcome_status", "RUNNING") == "RUNNING"
+            and not warnings
+            and not reason
+            and not accepted
+        ):
+            completed.update(
+                _get(e, "at_ms")
+                for e in _get(row, "emitted_events", ())
+                if _get(e, "type") == "KEY_UP"
+                and _get(e, "key") == "UP"
+                and _get(e, "ok", True)
+            )
+        if (
             _get(row, "outcome_status", "RUNNING") != "RUNNING"
             or reason == "PERCEPTION_FAILED"
             or expired
             or any("STALE" in w for w in (*warnings, reason))
         ):
-            releases.extend(
-                _get(e, "at_ms") - clock
-                for e in _get(row, "emitted_events", ())
-                if _get(e, "type") == "KEY_UP" and _get(e, "ok", True)
-            )
+            deadline = _get(row, "valid_until_ms") if expired else None
+            if has_inference and "INFERENCE_DEADLINE_EXPIRED" in (*warnings, reason):
+                deadline = _get(row, "inference_start_ms") + task.inference_timeout_ms
+            for e in _get(row, "emitted_events", ()):
+                if _get(e, "type") == "KEY_UP" and _get(e, "ok", True):
+                    at = _get(e, "at_ms")
+                    releases.append(
+                        at
+                        - (
+                            deadline
+                            if deadline is not None and deadline <= at
+                            else clock
+                        )
+                    )
     errors = []
     down = None
     for e in key_events:
@@ -104,7 +137,8 @@ def compute_live_telemetry(
         if _get(e, "type") == "KEY_DOWN":
             down = _get(e, "at_ms")
         elif down is not None and _get(e, "type") == "KEY_UP":
-            errors.append(_get(e, "at_ms") - down - task.default_tap_hold_ms)
+            if not records or _get(e, "at_ms") in completed:
+                errors.append(_get(e, "at_ms") - down - task.default_tap_hold_ms)
             down = None
     absolute = list(map(abs, errors))
     taps = _stats(absolute)
@@ -125,8 +159,19 @@ def compute_live_telemetry(
         stages["cache_hit_rate"] = sum(bool(t.get("cache_hit")) for t in rows) / len(
             rows
         )
+    fps = _rate([t for _, t in frames])
+    if capture_stats:
+        count = capture_stats.get("captured_frames")
+        first = capture_stats.get("first_capture_ms")
+        last = capture_stats.get("last_capture_ms")
+        if (
+            all(type(x) is int for x in (count, first, last))
+            and count >= 2
+            and last > first
+        ):
+            fps = 1000 * (count - 1) / (last - first)
     return {
-        "capture_fps": _rate([t for _, t in frames]),
+        "capture_fps": fps,
         "policy_update_hz": _rate(decisions),
         "first_action_commit_latency_ms": commits[0] if commits else None,
         "commit_latency_ms": _stats(commits),

@@ -115,7 +115,8 @@ class MultiKeyExecutor:
             ok = True
         except BaseException as exc:
             self.uncertain_keys.add(key)
-            self.key_events.append(KeyEvent(at_ms, key, event_type, False))
+            sent_ms = self.event_clock_ms() if self.event_clock_ms else at_ms
+            self.key_events.append(KeyEvent(sent_ms, key, event_type, False))
             raise ExecutorError(str(exc)) from exc
         else:
             # Live sessions timestamp completed sends. Replay keeps logical time.

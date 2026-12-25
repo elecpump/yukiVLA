@@ -14,7 +14,8 @@ from test_runtime_v2 import Backend, scene, walk
 from yukivla import dagger_eval, recorder
 from yukivla import dataset_v2 as ds
 from yukivla import hk_vla_live as live
-from yukivla.contracts import KeyEvent
+from yukivla.contracts import KeyEvent, KeyEventType
+from yukivla.executor_v2 import ExecutorError, MultiKeyExecutor
 from yukivla.hk_dirtmouth import dirtmouth_task_spec
 from yukivla.live_telemetry import (
     VramSampler,
@@ -22,6 +23,7 @@ from yukivla.live_telemetry import (
     verify_watchdog_stall_release,
 )
 from yukivla.runtime_v2 import LiveRunnerV2
+from yukivla.vla_action import build_vla_samples
 from yukivla.vla_model import LinearStubVLAEngine, VLAConfig, save_vla_checkpoint
 from yukivla.vla_policy import VLAPolicy
 
@@ -56,6 +58,7 @@ def test_metrics(monkeypatch):
             "warnings": ["ACTION_DEADLINE_EXPIRED"],
             "emitted_events": [events[3]],
         },
+        {"clock_ms": 90, "emitted_events": [events[1]]},
         {"clock_ms": 294, "outcome_status": "FAILED", "emitted_events": [events[-1]]},
     ]
     stages = [
@@ -74,8 +77,8 @@ def test_metrics(monkeypatch):
         m["first_action_commit_latency_ms"],
     ) == (20, 10, 20)
     assert m["commit_latency_ms"]["max"] == 20
-    assert m["tap_hold_error_ms"]["samples"] == [0, -5, 10]
-    assert m["tap_hold_error_ms"]["mean_abs"] == 5
+    assert m["tap_hold_error_ms"]["samples"] == [0]
+    assert m["tap_hold_error_ms"]["mean_abs"] == 0
     assert m["release_latency_ms"]["samples"] == [3, 6]
     assert m["release_latency_ms"]["worst_ms"] == 6
     assert m["stale_drop_rate"] == 0.5
@@ -119,8 +122,10 @@ def test_live(tmp_path, monkeypatch, capsys):
 
     class Runner:
         records = key_events = ()
+        capture_stats = None
 
         def __init__(self, backend, task, policy, **kw):
+            assert policy.policy_kind == "real_vla"
             assert kw["verifier"].independent and kw["perception"] is None
             assert kw["history_k"] == 2 and kw["ring_capacity"] == 8
             assert (
@@ -155,6 +160,12 @@ def test_live(tmp_path, monkeypatch, capsys):
         report["os_release_verified"]
         and not report["checkpoint_config"]["offline_gate_passed"]
     )
+
+    monkeypatch.setitem(sys.modules, "torch", None)
+    assert (
+        live.main(args + ["--allow-unverified-checkpoint", "--soak-minutes", "1"]) == 1
+    )
+    assert json.loads(capsys.readouterr().out)["error"] == "vram_unavailable"
 
 
 def make(root, mode="dagger", backend=None, **kwargs):
@@ -198,12 +209,21 @@ def test_takeover(tmp_path, monkeypatch, mode):
         sampler=sample,
         takeover_event=takeover,
     )
+    joined = []
+    wait = LiveRunnerV2.wait_workers
+
+    def join(runner, timeout):
+        wait(runner, timeout)
+        joined.append(timeout)
+
+    monkeypatch.setattr(LiveRunnerV2, "wait_workers", join)
     path = rec.run(0.35)
+    assert 5.0 in joined
     assert recorder.validate_episode(path)["valid"]
     events = recorder._rows(path / "input_events.jsonl")
     assert [e["source"] for e in events] == [
-        "teacher",
-        "teacher",
+        "policy",
+        "policy",
         "takeover",
         "takeover",
     ], rec.meta
@@ -555,3 +575,204 @@ def test_cancel_releases_without_waiting_for_inference():
         finally:
             release.set()
             runner.wait_workers(1)
+
+
+def test_black_frame_pauses_without_perception():
+    backend = Backend()
+    verifier = live.DirtmouthTaskVerifier(
+        lambda frame: scene(frame, failed=backend.down.is_set()), independent=True
+    )
+    with LiveRunnerV2(
+        backend, TASK, VLAPolicy(Moving(CFG)), perception=None, verifier=verifier
+    ) as runner:
+        assert runner.capture_stats is None
+        runner.start_task()
+        assert backend.up.wait(1)
+        records = runner.records
+        commit = next(r for r in records if r.accepted_action)
+        pause = next(r for r in records if "BLACK_FRAME" in r.warnings)
+        assert pause.guard_epoch == commit.guard_epoch + 1
+        assert not pause.held_keys and pause.emitted_events[0].type == "KEY_UP"
+        assert pause.clock_ms < commit.clock_ms + TASK.action_timeout_ms
+        runner.cancel()
+
+
+def test_live_cadence():
+    hits = []
+    ready = Event()
+
+    class Slow(Moving):
+        def predict_step(self, frames, instruction, *, reset_cache):
+            time.sleep(0.065)
+            if not reset_cache:
+                assert frames[-2] is self.last
+            self.last = frames[-1]
+            hits.append(not reset_cache)
+            if len(hits) == 10:
+                ready.set()
+            d, u, _ = super().predict_step(frames, instruction, reset_cache=reset_cache)
+            return d, u, {"cache_hit": hits[-1]}
+
+    with LiveRunnerV2(
+        Backend(), TASK, VLAPolicy(Slow(CFG)), capture_interval_ms=33
+    ) as runner:
+        runner.start_task()
+        assert ready.wait(3)
+        runner.cancel()
+        runner.wait_workers(2)
+        assert runner.capture_stats["captured_frames"] > len(hits)
+        assert sum(hits) / len(hits) >= 0.8
+
+
+def test_two_step_tap():
+    class Tap(Moving):
+        def predict_step(self, *args, **kwargs):
+            d, u, m = super().predict_step(*args, **kwargs)
+            u[1] = 1
+            return d, u, m
+
+    backend = Backend()
+    policy = VLAPolicy(Tap(replace(CFG, max_commit_steps=2)))
+    with LiveRunnerV2(backend, TASK, policy, capture_interval_ms=500) as runner:
+        session = runner.start_task()
+        end = time.monotonic() + 1
+        while not session.interact_attempts and time.monotonic() < end:
+            time.sleep(0.005)
+        runner.cancel()
+        assert session.interact_attempts == 1
+        assert any(
+            r.step_index == 1 and r.accepted_action.taps
+            for r in runner.records
+            if r.accepted_action
+        )
+        assert [(k, t) for k, t, _ in backend.events][-2:] == [
+            ("UP", "KEY_DOWN"),
+            ("UP", "KEY_UP"),
+        ]
+
+
+def test_boundary(tmp_path):
+    root, path = pilot(tmp_path)
+    entries = ds.read_json(path)["splits"]["train"][:2]
+    for entry, boundary in zip(entries, [125, None]):
+        folder = root / entry["episode_id"]
+        meta = folder / "meta.json"
+        meta.write_text(
+            json.dumps(
+                dict(
+                    ds.read_json(meta),
+                    collection_source="dagger",
+                    takeover_at_ms=boundary,
+                )
+            ),
+            encoding="utf8",
+        )
+        for name in ("input_events.jsonl", "trajectory.jsonl"):
+            file = folder / name
+            rows = recorder._rows(file)
+            for row in rows:
+                for event in row.get("events_in_window", [row]):
+                    if event["at_ms"] < (boundary or 999):
+                        event["source"] = "policy"
+            file.write_text(
+                "".join(json.dumps(r) + chr(10) for r in rows), encoding="utf8"
+            )
+    manifest = ds.build_dataset_manifest(root, tmp_path / "new" / "manifest.json")
+    first, second = [e["episode_id"] for e in entries]
+    assert (
+        next(e for e in manifest["splits"]["train"] if e["episode_id"] == first)[
+            "takeover_at_ms"
+        ]
+        == 125
+    )
+    samples = build_vla_samples(manifest, verify_files=True)
+    assert not any(s.episode_id == second for s in samples)
+    kept = [s for s in samples if s.episode_id == first]
+    assert [s.frame_index for s in kept] == [3, 4, 5, 6]
+    assert kept[0].frame_paths[0] != kept[0].frame_paths[1]
+
+
+def test_transient_key(tmp_path):
+    backend = Backend()
+    backend.controls_os_keys = True
+    executor = MultiKeyExecutor()
+    runner = SimpleNamespace(
+        executor=executor, running=True, held_keys=set(), key_events=executor.key_events
+    )
+
+    def sample():
+        executor._emit_key(0, "UP", KeyEventType.KEY_DOWN)
+        executor._emit_key(1, "UP", KeyEventType.KEY_UP)
+        rec.stop.set()
+        return {"UP"}
+
+    rec = make(
+        tmp_path, backend=backend, policy=SimpleNamespace(decide=walk), sampler=sample
+    )
+    rec.origin = time.perf_counter_ns()
+    rec._poll(runner)
+    assert rec.meta["takeover_at_ms"] is None
+
+
+def test_failed_send_clock():
+    def send(key, kind):
+        if key == "UP":
+            raise OSError()
+
+    ex = MultiKeyExecutor(send)
+    ex.event_clock_ms = iter([12, 13]).__next__
+    ex._emit_key(10, "LEFT", KeyEventType.KEY_UP)
+    with pytest.raises(ExecutorError):
+        ex._emit_key(10, "UP", KeyEventType.KEY_UP)
+    assert [e.at_ms for e in ex.key_events] == [12, 13]
+
+
+def test_capture_and_deadlines():
+    rows = [
+        {"clock_ms": i, "decision_id": i, "rejection_reason": r}
+        for i, r in enumerate(["ACTION_EXPIRED", "CHUNK_EXPIRED", "UNAUTHORIZED_TOKEN"])
+    ]
+    rows.append(
+        {
+            "clock_ms": 420,
+            "warnings": ["INFERENCE_DEADLINE_EXPIRED"],
+            "inference_start_ms": 5,
+            "emitted_events": [KeyEvent(425, "LEFT", "KEY_UP", True)],
+        }
+    )
+    m = compute_live_telemetry(
+        rows,
+        [],
+        None,
+        TASK,
+        capture_stats={
+            "captured_frames": 31,
+            "first_capture_ms": 10,
+            "last_capture_ms": 1010,
+        },
+    )
+    assert m["capture_fps"] == 30 and m["stale_drop_rate"] == 1
+    assert m["release_latency_ms"]["samples"] == [20]
+
+
+def test_unsafe_round():
+    report = {
+        "round_id": "a",
+        "error": "unsafe_release",
+        "unverified_checkpoint_override": True,
+        "runs": [
+            {
+                "summary": {"outcome_status": "SUCCESS"},
+                "os_release_verified": False,
+                "spawn_bucket": "edge",
+            }
+        ],
+    }
+    row = dagger_eval.compare_closed_loop_rounds([report])["rounds"][0]
+    assert (
+        row["failure_reasons"] == {"unsafe_release": 1}
+        and row["residual_key_incidents"] == 1
+    )
+    assert row["error"] == "unsafe_release" and row["unverified_checkpoint_override"]
+    with pytest.raises(ValueError, match="spawn"):
+        dagger_eval.compare_closed_loop_rounds([report], blocked_spawn_buckets=["edge"])

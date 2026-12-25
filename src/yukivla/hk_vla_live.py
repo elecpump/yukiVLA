@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from .dataset_v2 import resolve_instruction
+from .eval_suites import AntiLeakagePolicyWrapper
 from .hk_dirtmouth import (
     DirtmouthPerceptor,
     DirtmouthTaskId,
@@ -119,7 +120,7 @@ def main(argv=None):
                 with LiveRunnerV2(
                     backend,
                     task,
-                    policy,
+                    AntiLeakagePolicyWrapper(policy, "real_vla"),
                     perception=None,
                     verifier=DirtmouthTaskVerifier(
                         DirtmouthPerceptor(), independent=True
@@ -155,6 +156,7 @@ def main(argv=None):
                 runner.key_events,
                 summary,
                 task,
+                capture_stats=runner.capture_stats,
                 policy_telemetries=tuple(policy.stages) if complete else (),
                 vram_samples_mib=tuple(sampler.samples) if complete else (),
             )
@@ -173,6 +175,9 @@ def main(argv=None):
             memory = vram_summary(completed_samples)
             if not clean or summary.residual_keys or summary.uncertain_keys:
                 report["error"] = "unsafe_release"
+                break
+            if args.soak_minutes is not None and memory is None:
+                report["error"] = "vram_unavailable"
                 break
             if memory and memory["leak_suspected"]:
                 report["error"] = "vram_drift"
@@ -194,6 +199,8 @@ def main(argv=None):
         if report.get("error") != "worker_timeout"
         else None,
     )
+    if args.soak_minutes is not None and report["vram"] is None:
+        report.setdefault("error", "vram_unavailable")
     print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
     return int(
         "error" in report

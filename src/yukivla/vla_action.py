@@ -55,10 +55,20 @@ def decode_logits_to_chunk(
     if chunk_id is None:
         chunk_id = f"vla-{decision_id}-{source_frame_id}"
     deadline = source_captured_at_ms + task.decision_timeout_ms
-    # Leave room for inference before the first commit.
-    first = max(
-        source_captured_at_ms + 1, deadline - (max_commit_steps - 1) * step_duration_ms
-    )
+    first = chunk_end = deadline
+    if max_commit_steps > 1:
+        chunk_end = min(deadline, source_captured_at_ms + task.action_timeout_ms)
+        budget = chunk_end - source_captured_at_ms
+        # The first deadline includes inference. Only the second step starts
+        # at a scheduled boundary, potentially one watchdog tick late.
+        hold = task.default_tap_hold_ms
+        first_hold = hold if up[0] >= up_threshold else 0
+        reserve = hold + 20 if up[1] >= up_threshold else 1
+        inference_allowance = min(150, task.inference_timeout_ms)
+        first_duration = max(
+            inference_allowance + first_hold, min(step_duration_ms, budget // 2)
+        )
+        first = source_captured_at_ms + max(1, min(first_duration, budget - reserve))
     steps = []
     for i, index in enumerate(d.argmax(axis=1)):
         action_id = f"{chunk_id}-{i}"
@@ -74,10 +84,10 @@ def decode_logits_to_chunk(
             )
         steps.append(
             ActionSpec(
-                (DIRECTIONS[index],) if index else (),
+                (DIRECTIONS[index],) if index and not taps else (),
                 taps,
                 action_id,
-                min(deadline, first + i * step_duration_ms),
+                first if i == 0 else chunk_end,
             )
         )
     chunk = ActionChunk(
@@ -138,6 +148,18 @@ def build_vla_samples(
         entries = [e for e in entries if e["episode_id"] in ids]
     samples = []
     for e in entries:
+        boundary = 0
+        if e["collection_source"] in ("dagger", "takeover"):
+            meta = (
+                e
+                if "takeover_at_ms" in e
+                else ds.read_json(Path(e["path"]) / "meta.json")
+            )
+            boundary = meta.get("takeover_at_ms")
+            if boundary is None:
+                continue
+            if type(boundary) is not int or boundary < 0:
+                raise ValueError("invalid takeover boundary")
         rows = ds.trajectory(e)
         paths = [Path(e["path"]) / r["image_path"] for r in rows]
         weights, _ = ds.compute_transition_weights(
@@ -148,6 +170,8 @@ def build_vla_samples(
         ]
         targets.extend([(0, 0.0, 0.0)] * (horizon_h - 1))
         for i, row in enumerate(rows):
+            if row["capture_start_ms"] < boundary:
+                continue
             samples.append(
                 VLASample(
                     e["episode_id"],

@@ -244,20 +244,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--yolo-model", type=Path)
     parser.add_argument("--vla-checkpoint", type=Path)
     args = parser.parse_args(argv)
-    if args.perceptor == "yolo" and not args.yolo_model:
+    if args.perceptor == "yolo" and not args.yolo_model and (args.dry_run or not args.vla_checkpoint):
         parser.error("--yolo-model required for yolo")
     if args.samples < 1:
         parser.error("--samples must be positive")
     task = dirtmouth_task_spec(args.task)
     policy = None
     if args.vla_checkpoint and not args.dry_run:
+        from .eval_suites import AntiLeakagePolicyWrapper
+        from .live_telemetry import live_budget
         from .vla_model import load_vla_checkpoint
         from .vla_policy import VLAPolicy
 
         policy = VLAPolicy(load_vla_checkpoint(args.vla_checkpoint, require_live_gate=True))
+        task = live_budget(task)
+        policy = AntiLeakagePolicyWrapper(policy, "real_vla")
     hwnd = resolve_hwnd(hwnd=args.hwnd, window_title=None if args.hwnd else args.window_title)
     report = {"window_identity": get_window_identity(hwnd), "task": task.task_id}
-    if args.perceptor == "yolo":
+    if policy:
+        perceive = None
+    elif args.perceptor == "yolo":
         from .yolo_vision import YoloOnnxPerceptor
         perceive = YoloOnnxPerceptor(args.yolo_model)
     else:
@@ -281,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(dict(report, error="control_keys_not_verified_up")))
             return 1
         verifier = (DirtmouthTaskVerifier(DirtmouthPerceptor(), independent=True)
-                    if args.perceptor == "yolo" else DirtmouthTaskVerifier(perceive))
+                    if policy or args.perceptor == "yolo" else DirtmouthTaskVerifier(perceive))
         history = policy.engine.config.history_k if policy else 2
         with LiveRunnerV2(backend, task, policy or DirtmouthRulePolicy(perceive),
                           verifier=verifier, perception=perceive,

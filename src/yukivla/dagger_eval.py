@@ -17,7 +17,9 @@ def _change(current, base):
     }
 
 
-def compare_closed_loop_rounds(round_reports, *, frozen_holdout=None):
+def compare_closed_loop_rounds(
+    round_reports, *, frozen_holdout=None, blocked_spawn_buckets=()
+):
     locked = frozen_ids(frozen_holdout) if frozen_holdout is not None else None
     rounds = []
     for report in round_reports:
@@ -28,13 +30,20 @@ def compare_closed_loop_rounds(round_reports, *, frozen_holdout=None):
         incidents = 0
         for run in runs:
             summary = run.get("summary", run)
-            if locked is not None:
-                check_correction(run, locked)
+            if locked is not None or blocked_spawn_buckets:
+                check_correction(run, locked or (), blocked_spawn_buckets)
                 if summary is not run:
-                    check_correction(summary, locked)
-            if summary["outcome_status"] != "SUCCESS":
+                    check_correction(summary, locked or (), blocked_spawn_buckets)
+            unsafe = run.get("os_release_verified") is False
+            if unsafe:
+                reasons["unsafe_release"] += 1
+            elif summary["outcome_status"] != "SUCCESS":
                 reasons[summary.get("reason") or "unknown"] += 1
-            incidents += bool(summary.get("residual_keys"))
+            incidents += (
+                unsafe
+                or bool(summary.get("residual_keys"))
+                or bool(summary.get("uncertain_keys"))
+            )
         n = len(runs)
         failures = reasons.total()
         rate = failures / n
@@ -43,6 +52,10 @@ def compare_closed_loop_rounds(round_reports, *, frozen_holdout=None):
         rounds.append(
             dict(
                 round_id=report["round_id"],
+                error=report.get("error"),
+                unverified_checkpoint_override=report.get(
+                    "unverified_checkpoint_override", False
+                ),
                 episodes=n,
                 successes=n - failures,
                 failures=failures,
@@ -63,11 +76,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", nargs="+", type=Path, required=True)
     parser.add_argument("--frozen-holdout", type=Path)
+    parser.add_argument("--blocked-spawn-buckets", nargs="+", default=())
     args = parser.parse_args(argv)
     reports = [{"round_id": p.stem, **read_json(p)} for p in args.rounds]
     print(
         json.dumps(
-            compare_closed_loop_rounds(reports, frozen_holdout=args.frozen_holdout),
+            compare_closed_loop_rounds(
+                reports,
+                frozen_holdout=args.frozen_holdout,
+                blocked_spawn_buckets=args.blocked_spawn_buckets,
+            ),
             indent=2,
             allow_nan=False,
         )
