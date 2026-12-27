@@ -709,6 +709,7 @@ def test_train_windows(tmp_path, monkeypatch):
     for split in ("val", "holdout"):
         for kwargs in (
             {"exclude_zero_move": True},
+            {"trim_leading_stop": True},
             {"history_dt_range": (25, 150)},
             {"zero_move_pre_up_frames": 0},
             {"max_post_up_frames": 0},
@@ -716,6 +717,53 @@ def test_train_windows(tmp_path, monkeypatch):
         ):
             with pytest.raises(ValueError, match="train-only"):
                 build_vla_samples(manifest, split, allow_holdout=True, **kwargs)
+
+
+def test_trim_leading_stop(tmp_path, monkeypatch):
+    _, manifest = pilot(tmp_path)
+    entries = ds.read_json(manifest)["splits"]["train"]
+    original = ds.trajectory
+
+    def trajectory(entry):
+        rows = original(entry)
+        for i, row in enumerate(rows):
+            row["held_keys"] = ["LEFT"] if entry == entries[0] and i in (2, 3) else []
+            row["events_in_window"] = (
+                [{"key": "UP", "event_type": "KEY_DOWN", "at_ms": 250}]
+                if i == 5
+                else []
+            )
+        return rows
+
+    monkeypatch.setattr(ds, "trajectory", trajectory)
+    baseline = build_vla_samples(manifest, zero_move_pre_up_frames=1)
+    trimmed = build_vla_samples(
+        manifest, zero_move_pre_up_frames=1, trim_leading_stop=True
+    )
+    first_id = entries[0]["episode_id"]
+    moved = [s for s in trimmed if s.episode_id == first_id]
+    assert [s.frame_index for s in moved] == [2, 3, 4, 5, 6]
+    # History still references the preceding stationary frame, starting on first movement.
+    base_first = [s for s in baseline if s.episode_id == first_id]
+    assert moved[0] == base_first[2]
+    assert moved[0].direction_targets[0] == 1
+    assert moved[0].frame_paths == (base_first[1].frame_paths[-1], base_first[2].frame_paths[-1])
+    # Stationary episodes are untouched by trim_leading_stop.
+    assert [s for s in trimmed if s.episode_id != first_id] == [
+        s for s in baseline if s.episode_id != first_id
+    ]
+
+    called = {}
+
+    def spy_train(manifest_arg, output_arg, config_arg, **kwargs):
+        called.update(kwargs)
+        return {}
+
+    monkeypatch.setattr(vla_train, "train_bc", spy_train)
+    assert (
+        vla_train.main(["--manifest", "m", "--output", "o", "--trim-leading-stop"]) == 0
+    )
+    assert called["trim_leading_stop"] is True
 
 
 def test_separate_losses():

@@ -168,6 +168,7 @@ def build_vla_samples(
     history_dt_range: tuple[int, int] | None = None,
     zero_move_pre_up_frames: int | None = None,
     exclude_zero_move: bool = False,
+    trim_leading_stop: bool = False,
     max_post_up_frames: int | None = None,
     up_dilate_pre: int = 0,
     up_ignore_pre: int = 0,
@@ -196,6 +197,7 @@ def build_vla_samples(
         raise ValueError("frame counts must be nonnegative integers")
     if split != "train" and (
         exclude_zero_move
+        or trim_leading_stop
         or history_dt_range is not None
         or zero_move_pre_up_frames is not None
         or max_post_up_frames is not None
@@ -241,15 +243,23 @@ def build_vla_samples(
         targets = [
             (DIRECTIONS.index(d), float(bool(up)), 1.0) for d, up in ds.labels(rows)
         ]
-        stationary = not any(d for d, _, _ in targets)
+        first_move = next((i for i, (d, _, _) in enumerate(targets) if d), None)
+        stationary = first_move is None
         if exclude_zero_move and stationary:
             continue
         events = [i for i, (_, up, _) in enumerate(targets) if up]
         first = 0
-        if stationary and zero_move_pre_up_frames is not None:
-            if not events:
-                continue
-            first = max(0, events[0] - zero_move_pre_up_frames)
+        if stationary:
+            if zero_move_pre_up_frames is not None:
+                if not events:
+                    continue
+                first = max(0, events[0] - zero_move_pre_up_frames)
+        elif trim_leading_stop:
+            first = (
+                min(first_move, max(0, events[0] - up_dilate_pre))
+                if events
+                else first_move
+            )
         end = len(rows)
         if events and max_post_up_frames is not None:
             end = min(end, events[-1] + 1 + max_post_up_frames)

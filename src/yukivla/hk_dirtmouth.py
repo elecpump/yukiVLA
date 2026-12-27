@@ -197,12 +197,17 @@ def _goal_visible(task_id: str, obs: SceneObservation) -> bool:
 
 
 class DirtmouthTaskVerifier:
-    def __init__(self, perceptor=None, *, independent=False, defer_before_interact: bool = False):
+    def __init__(self, perceptor=None, *, independent=False, defer_before_interact: bool = False,
+                 min_verify_interval_ms: int = 0):
+        if type(min_verify_interval_ms) is not int or min_verify_interval_ms < 0:
+            raise ValueError("min_verify_interval_ms must be a nonnegative int")
         self.perceptor = perceptor or DirtmouthPerceptor()
         self.independent = independent
         self.defer_before_interact = defer_before_interact
+        self.min_verify_interval_ms = min_verify_interval_ms
         self._initial_checked = set()
         self._preexisting = set()
+        self._last_verify: dict[tuple, tuple[tuple, int]] = {}
 
     def verify(self, inputs: VerificationInput) -> VerificationResult:
         if self.independent and inputs.frame is None:
@@ -224,6 +229,30 @@ class DirtmouthTaskVerifier:
                 "deferred_pre_interact": True, "interact_attempts": 0,
                 "last_tap_frame_id": tap, "last_tap_completed_at_ms": completed,
             })
+        if self.independent and self.min_verify_interval_ms > 0 and attempts >= 1:
+            frame = inputs.frame
+            t = frame.captured_at_ms
+            in_window = (
+                tap is not None and frame.frame_id > tap and completed is not None
+                and 0 < t - completed <= task.confirm_timeout_ms
+            )
+            tap_state = (attempts, tap, completed)
+            prev = self._last_verify.get(key)
+            defer = not in_window
+            if not defer and prev is not None and prev[0] == tap_state:
+                elapsed = t - prev[1]
+                near_deadline = t + self.min_verify_interval_ms > completed + task.confirm_timeout_ms
+                defer = 0 <= elapsed < self.min_verify_interval_ms and not near_deadline
+            if defer:
+                if _black(frame):
+                    return VerificationResult(VerificationStatus.INVALID_EVIDENCE, "BLACK_FRAME",
+                                              None, None, {})
+                return VerificationResult(VerificationStatus.PENDING, None, None, None, {
+                    "preexisting_signal": key in self._preexisting, "goal_visible": False,
+                    "deferred_post_interact": True, "interact_attempts": attempts,
+                    "last_tap_frame_id": tap, "last_tap_completed_at_ms": completed,
+                })
+            self._last_verify[key] = (tap_state, t)
         obs = None if self.independent else inputs.observation
         if obs is None:
             obs = self.perceptor(inputs.frame)

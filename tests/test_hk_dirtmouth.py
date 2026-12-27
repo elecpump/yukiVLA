@@ -402,3 +402,66 @@ def test_deferred_independent_verification(images, perceive):
     assert check(goal, "new", **TAP).status == SUCCESS
     assert check(goal, "new", "bench", **TAP).status == VerificationStatus.PENDING
     assert len(calls) == 5
+
+
+def test_post_interact_verify_throttling(images, perceive):
+    for bad in (-1, True, 1.5):
+        with pytest.raises(ValueError):
+            DirtmouthTaskVerifier(perceive, independent=True, min_verify_interval_ms=bad)
+    calls = []
+
+    def detect(frame):
+        calls.append(frame.frame_id)
+        return perceive(frame)
+
+    spec = dirtmouth_task_spec("elderbug")
+    verifier = DirtmouthTaskVerifier(
+        detect, independent=True, defer_before_interact=True, min_verify_interval_ms=120
+    )
+
+    def run(image, fid, t, **ctx):
+        frame = FramePacket(fid, t, Source.REPLAY, image)
+        return verifier.verify(
+            VerificationInput(spec, t, frame=frame, context={"session_id": "s1", **ctx})
+        )
+
+    prompt, goal = images["002_prompt"], images["003_dialogue"]
+    # Initial check runs once; subsequent pre-interact frames defer.
+    assert run(prompt, 1, 0).status == VerificationStatus.PENDING
+    assert run(prompt, 2, 50).evidence["deferred_pre_interact"]
+    assert calls == [1]
+
+    # Tap in progress (completed=None) or frame_id <= tap or expired window defers without OpenCV.
+    for fid, t, ctx in (
+        (3, 100, {"interact_attempts": 1, "last_tap_frame_id": 2, "last_tap_completed_at_ms": None}),
+        (2, 150, {"interact_attempts": 1, "last_tap_frame_id": 2, "last_tap_completed_at_ms": 100}),
+        (4, 100 + spec.confirm_timeout_ms + 1, {
+            "interact_attempts": 1, "last_tap_frame_id": 2, "last_tap_completed_at_ms": 100
+        }),
+    ):
+        res = run(goal, fid, t, **ctx)
+        assert res.status == VerificationStatus.PENDING and res.evidence["deferred_post_interact"]
+    assert calls == [1]
+
+    # Black frames are still caught even when post-interact check would otherwise defer.
+    black = run(
+        np.zeros_like(goal), 5, 110,
+        interact_attempts=1, last_tap_frame_id=2, last_tap_completed_at_ms=None,
+    )
+    assert black.status == VerificationStatus.INVALID_EVIDENCE and black.reason == "BLACK_FRAME"
+
+    # First eligible post-tap frame runs immediately; frames within 120 ms defer; >=120 ms runs.
+    tap = {"interact_attempts": 1, "last_tap_frame_id": 2, "last_tap_completed_at_ms": 100}
+    assert run(prompt, 6, 150, **tap).status == VerificationStatus.PENDING
+    assert calls == [1, 6]
+    deferred = run(prompt, 7, 220, **tap)
+    assert deferred.status == VerificationStatus.PENDING and deferred.evidence["deferred_post_interact"]
+    assert calls == [1, 6]
+    assert run(prompt, 8, 270, **tap).status == VerificationStatus.PENDING
+    assert calls == [1, 6, 8]
+
+    # Near the confirm_timeout deadline (<120 ms left), throttling is bypassed so the last frame is checked.
+    near_end = 100 + spec.confirm_timeout_ms - 40
+    assert run(prompt, 9, near_end - 80, **tap).status == VerificationStatus.PENDING
+    assert run(goal, 10, near_end, **tap).status == SUCCESS
+    assert calls == [1, 6, 8, 9, 10]

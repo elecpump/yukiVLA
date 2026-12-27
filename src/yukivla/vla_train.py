@@ -265,6 +265,7 @@ def train_bc(
     aug_shift_x_frac: float = 0.0,
     zero_move_pre_up_frames: int | None = None,
     exclude_zero_move=False,
+    trim_leading_stop=False,
     max_post_up_frames=None,
     up_dilate_pre=0,
     up_ignore_pre=0,
@@ -317,6 +318,7 @@ def train_bc(
         history_dt_range=history_dt_range,
         zero_move_pre_up_frames=zero_move_pre_up_frames,
         exclude_zero_move=exclude_zero_move,
+        trim_leading_stop=trim_leading_stop,
         max_post_up_frames=max_post_up_frames,
         up_dilate_pre=up_dilate_pre,
         up_ignore_pre=up_ignore_pre,
@@ -505,6 +507,7 @@ def main(argv=None):
     parser.add_argument("--eval-holdout", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--exclude-zero-move", action="store_true")
+    parser.add_argument("--trim-leading-stop", action="store_true")
     parser.add_argument("--max-post-up-frames", type=int, default=None)
     parser.add_argument("--up-dilate-pre", type=int, default=0)
     parser.add_argument("--up-ignore-pre", type=int, default=0)
@@ -554,6 +557,7 @@ def main(argv=None):
         aug_shift_x_frac=args.aug_shift_x_frac,
         zero_move_pre_up_frames=args.zero_move_pre_up_frames,
         exclude_zero_move=args.exclude_zero_move,
+        trim_leading_stop=args.trim_leading_stop,
         max_post_up_frames=args.max_post_up_frames,
         up_dilate_pre=args.up_dilate_pre,
         up_ignore_pre=args.up_ignore_pre,

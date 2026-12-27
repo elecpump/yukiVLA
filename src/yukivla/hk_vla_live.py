@@ -131,7 +131,10 @@ def main(argv=None):
                     AntiLeakagePolicyWrapper(policy, "real_vla"),
                     perception=None,
                     verifier=DirtmouthTaskVerifier(
-                        DirtmouthPerceptor(), independent=True, defer_before_interact=True
+                        DirtmouthPerceptor(),
+                        independent=True,
+                        defer_before_interact=True,
+                        min_verify_interval_ms=120,
                     ),
                     history_k=k,
                     ring_capacity=max(8, k),
