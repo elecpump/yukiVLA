@@ -5,16 +5,28 @@ import cv2
 import numpy as np
 import pytest
 
-from yukivla.contracts import FramePacket, KeyEventType, OutcomeStatus, PerceptionStatus, Source
+from yukivla.contracts import (
+    FramePacket,
+    KeyEventType,
+    OutcomeStatus,
+    PerceptionStatus,
+    Source,
+)
 from yukivla.contracts_v2 import (
-    PolicyInput, RunSummaryV2, TickLogRecordV2, VerificationInput, VerificationStatus,
+    PolicyInput,
+    RunSummaryV2,
+    TickLogRecordV2,
+    VerificationInput,
+    VerificationStatus,
 )
 from yukivla.hk_dirtmouth import (
-    DirtmouthPerceptor, DirtmouthRulePolicy, DirtmouthTaskVerifier, dirtmouth_task_spec,
+    DirtmouthPerceptor,
+    DirtmouthRulePolicy,
+    DirtmouthTaskVerifier,
+    dirtmouth_task_spec,
 )
 from yukivla.live_backend import PreflightReport
 from yukivla.runtime_v2 import LiveRunnerV2
-
 
 ROOT = Path(__file__).resolve().parents[1] / "replays"
 CASES = {
@@ -23,7 +35,7 @@ CASES = {
     "mapshop": ("mapshop_prompt", "mapshop_open", "inspect"),
 }
 FRAMES = ["001_approach", *(name for pair in CASES.values() for name in pair[:2])]
-TAP = dict(interact_attempts=1, last_tap_frame_id=1, last_tap_completed_at_ms=100)
+TAP = {"interact_attempts": 1, "last_tap_frame_id": 1, "last_tap_completed_at_ms": 100}
 SUCCESS = VerificationStatus.VERIFIED_SUCCESS
 
 
@@ -66,9 +78,9 @@ def test_perception(images, perceive, scenes, name, mode):
         assert all(0 <= v <= 1 for v in (*e.bbox, e.center_y, e.confidence))
     assert obs.prompts == tuple(p for start, _, p in CASES.values() if name == start)
     assert obs.interact_prompt_visible == bool(obs.prompts)
-    assert obs.signals == dict(dialogue_flourish=name in ("003_dialogue", "mapshop_open"),
-                               elderbug_nameplate=name == "003_dialogue",
-                               knight_seated=name == "bench_seated", mapshop_notice=name == "mapshop_open")
+    assert obs.signals == {"dialogue_flourish": name in ("003_dialogue", "mapshop_open"),
+                               "elderbug_nameplate": name == "003_dialogue",
+                               "knight_seated": name == "bench_seated", "mapshop_notice": name == "mapshop_open"}
 
 
 @pytest.mark.parametrize("task", CASES)
@@ -133,9 +145,9 @@ def test_raw_and_preexisting(images, perceive, task):
 
 @pytest.mark.parametrize("task", CASES)
 @pytest.mark.parametrize("override", [
-    dict(interact_attempts=0), dict(last_tap_frame_id=2), dict(last_tap_frame_id=3),
-    dict(last_tap_frame_id=None), dict(last_tap_completed_at_ms=None),
-    dict(last_tap_completed_at_ms=200), dict(last_tap_completed_at_ms=201), "expired",
+    {"interact_attempts": 0}, {"last_tap_frame_id": 2}, {"last_tap_frame_id": 3},
+    {"last_tap_frame_id": None}, {"last_tap_completed_at_ms": None},
+    {"last_tap_completed_at_ms": 200}, {"last_tap_completed_at_ms": 201}, "expired",
 ])
 def test_causality(task, scenes, perceive, override):
     spec = dirtmouth_task_spec(task)
@@ -262,6 +274,7 @@ def test_prompt_alone_does_not_override_offset(task, offset, key, scenes, percei
 def test_cli(monkeypatch, capsys, images, dry):
     import json
     from contextlib import nullcontext
+
     from yukivla import hk_dirtmouth as hk
 
     backend = ReplayBackend(images["001_approach"], images["bench_prompt"], images["bench_seated"])
@@ -296,6 +309,7 @@ def test_cli(monkeypatch, capsys, images, dry):
 def test_cli_returns_nonzero_when_os_release_unverified(monkeypatch, capsys, images, post_sample):
     import json
     from contextlib import nullcontext
+
     from yukivla import hk_dirtmouth as hk
 
     backend = ReplayBackend(images["001_approach"], images["bench_prompt"], images["bench_seated"])
@@ -307,3 +321,84 @@ def test_cli_returns_nonzero_when_os_release_unverified(monkeypatch, capsys, ima
     assert hk.main(["--task", "bench"]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["os_release_verified"] is False
+
+
+@pytest.mark.parametrize("mode", ["original", "flip", "1080p"])
+def test_live_templates(perceive, mode):
+    from yukivla.hk_dirtmouth import PERCEPTOR_VERSION
+    assert PERCEPTOR_VERSION == "dirtmouth_template_v2"
+    for key, h, w, y in (("knight_seated_live",92,53,470),
+                          ("knight_talking_live",94,61,488),
+                          ("mapshop_door_lower",64,146,380)):
+        tpl = perceive.originals[key]
+        assert tpl.shape == (h,w)
+        gray = np.full((720,1280),30,np.uint8)
+        gray[y:y+h,300:300+w] = tpl
+        if key == "knight_talking_live":
+            flourish = perceive.originals["dialogue_flourish"]
+            fh,fw = flourish.shape
+            gray[:fh,:fw] = flourish
+        if mode == "flip":
+            gray = cv2.flip(gray,1)
+        elif mode == "1080p":
+            gray = cv2.resize(gray,(1920,1080))
+        obs = perceive(packet(cv2.cvtColor(gray,cv2.COLOR_GRAY2BGR)))
+        assert not obs.signals["knight_seated"]
+        if key != "knight_seated_live":
+            label = "knight" if key == "knight_talking_live" else "mapshop_door"
+            entity = next(e for e in obs.entities if e.label == label)
+            x = (300+w/2)/1280
+            assert entity.center_x == pytest.approx(1-x if mode=="flip" else x, abs=.01)
+        for task in CASES:
+            result = DirtmouthTaskVerifier(perceive).verify(
+                VerificationInput(dirtmouth_task_spec(task),200,observation=obs,context=TAP))
+            assert result.status != SUCCESS
+
+
+@pytest.mark.parametrize("mode", ["original", "flip", "1080p"])
+def test_seated_live_requires_nearby_bench(perceive, mode):
+    for x in (264, 600):
+        gray = np.full((720,1280),30,np.uint8)
+        gray[500:561,x:x+125] = perceive.originals["bench"]
+        gray[470:562,300:353] = perceive.originals["knight_seated_live"]
+        if mode == "flip":
+            gray = cv2.flip(gray,1)
+        elif mode == "1080p":
+            gray = cv2.resize(gray,(1920,1080))
+        obs = perceive(packet(cv2.cvtColor(gray,cv2.COLOR_GRAY2BGR)))
+        assert obs.signals["knight_seated"] == (x == 264)
+        for task in CASES:
+            result = DirtmouthTaskVerifier(perceive).verify(
+                VerificationInput(dirtmouth_task_spec(task),200,observation=obs,context=TAP))
+            assert (result.status == SUCCESS) == (x == 264 and task == "bench")
+
+
+def test_deferred_independent_verification(images, perceive):
+    calls = []
+
+    def detect(frame):
+        calls.append(frame)
+        return perceive(frame)
+
+    verifier = DirtmouthTaskVerifier(detect, independent=True, defer_before_interact=True)
+
+    def check(image, session="old", task="elderbug", **ctx):
+        return verifier.verify(VerificationInput(
+            dirtmouth_task_spec(task), 200, frame=packet(image),
+            context={"session_id": session, **ctx}))
+
+    goal = images["003_dialogue"]
+    assert check(goal).evidence["preexisting_signal"]
+    for image in (goal, images["002_prompt"]):
+        result = check(image)
+        assert result.status == VerificationStatus.PENDING
+        assert result.evidence["deferred_pre_interact"]
+        assert result.evidence["preexisting_signal"] and not result.evidence["goal_visible"]
+    black = check(np.zeros_like(goal))
+    assert black.status == VerificationStatus.INVALID_EVIDENCE and black.reason == "BLACK_FRAME"
+    assert len(calls) == 1
+    assert check(goal, **TAP).status == VerificationStatus.PENDING
+    assert not check(images["002_prompt"], "new").evidence["preexisting_signal"]
+    assert check(goal, "new", **TAP).status == SUCCESS
+    assert check(goal, "new", "bench", **TAP).status == VerificationStatus.PENDING
+    assert len(calls) == 5

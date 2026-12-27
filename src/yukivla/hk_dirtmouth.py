@@ -2,21 +2,35 @@
 from __future__ import annotations
 
 import argparse
-from enum import StrEnum
 import json
-from pathlib import Path
 import time
+from enum import StrEnum
+from pathlib import Path
 
 import cv2
 import numpy as np
 
 from .contracts import EOFPolicy, FramePacket, OutcomeStatus, PerceptionStatus
 from .contracts_v2 import (
-    ActionChunk, ActionSpec, DetectedEntity, KeyTapSpec, PolicyInput, PolicyOutput,
-    SceneObservation, TaskSpec, VerificationInput, VerificationResult, VerificationStatus,
+    ActionChunk,
+    ActionSpec,
+    DetectedEntity,
+    KeyTapSpec,
+    PolicyInput,
+    PolicyOutput,
+    SceneObservation,
+    TaskSpec,
+    VerificationInput,
+    VerificationResult,
+    VerificationStatus,
 )
 from .hk_elderbug import (
-    _DEFAULT_ASSETS_DIR, _MatchResult, _load_gray, _match_band, _resize_template, _wait_focus,
+    _DEFAULT_ASSETS_DIR,
+    _load_gray,
+    _match_band,
+    _MatchResult,
+    _resize_template,
+    _wait_focus,
 )
 from .runtime_v2 import LiveRunnerV2
 from .win32_backend import Win32Backend
@@ -49,6 +63,17 @@ def dirtmouth_task_spec(task_name: str) -> TaskSpec:
         eof_policy=EOFPolicy.STOP_ON_EOF, meta={"target": target, "prompt": prompt},
     )
 
+
+PERCEPTOR_VERSION = "dirtmouth_template_v2"
+
+# 720p dirt01 review final frames (x, y, width, height), BGR to grayscale.
+# 7083d810: (566, 470, 53, 92), 5e12805e: (656, 488, 61, 94).
+# Lower door: dirt01 door.png in grayscale.
+_SUPPLEMENTS = {
+    "knight_seated_live": (.64, .83, .87),
+    "knight_talking_live": (.64, .83, .87),
+    "mapshop_door_lower": (.51, .66, .78),
+}
 
 # Asset stem, vertical search band and minimum normalized correlation.
 _MATCHES = {
@@ -88,13 +113,16 @@ def _match_bench(gray: np.ndarray, template: np.ndarray, lo: float, hi: float) -
 
 
 def _black(frame: FramePacket) -> bool:
-    return frame.image.max() == 0 or frame.image.mean() < 1.0
+    # FramePacket guarantees nonempty uint8 BGR. Sum all channels in one pass.
+    return sum(cv2.sumElems(frame.image)) < frame.image.size
 
 
 class DirtmouthPerceptor:
     def __init__(self, assets_dir: Path = _DEFAULT_ASSETS_DIR):
         self.originals = {k: _load_gray(Path(assets_dir) / f"{stem}.png")
                           for k, (stem, *_) in _MATCHES.items()}
+        for key in _SUPPLEMENTS:
+            self.originals[key] = _load_gray(Path(assets_dir) / f"{key}.png")
         self.cache = {720: self.originals}
 
     def __call__(self, frame: FramePacket) -> SceneObservation:
@@ -108,12 +136,30 @@ class DirtmouthPerceptor:
             self.cache[height] = {k: _resize_template(t, height / 720)
                                   for k, t in self.originals.items()}
         matches = {}
-        for key, tpl in self.cache[height].items():
-            _, lo, hi, _ = _MATCHES[key]
+        for key, (_, lo, hi, _) in _MATCHES.items():
+            tpl = self.cache[height][key]
             matches[key] = (_match_bench(gray, tpl, lo, hi) if key == "bench" else
                             _match_band(gray, tpl, lo, hi, allow_flip=True))
         scores = {k: m.score for k, m in matches.items()}
         present = {k for k, score in scores.items() if score >= _MATCHES[k][-1]}
+        def supplement(key):
+            lo, hi, threshold = _SUPPLEMENTS[key]
+            m = _match_band(gray, self.cache[height][key], lo, hi, allow_flip=True)
+            scores[key] = m.score
+            return m if m.score >= threshold else None
+
+        if "mapshop_door" not in present and (door := supplement("mapshop_door_lower")):
+            matches["mapshop_door"] = door
+            present.add("mapshop_door")
+        if "dialogue_flourish" in present:
+            if talking := supplement("knight_talking_live"):
+                matches["knight"] = talking
+                present.add("knight")
+        elif "bench" in present and "knight_seated" not in present:
+            seated = supplement("knight_seated_live")
+            if seated and abs(matches["bench"].center_x - seated.center_x) < .05:
+                matches["knight_seated"] = seated
+                present.add("knight_seated")
         if "knight_seated" in present:
             matches["knight"] = matches["knight_seated"]
             present.add("knight")
@@ -151,15 +197,33 @@ def _goal_visible(task_id: str, obs: SceneObservation) -> bool:
 
 
 class DirtmouthTaskVerifier:
-    def __init__(self, perceptor=None, *, independent=False):
+    def __init__(self, perceptor=None, *, independent=False, defer_before_interact: bool = False):
         self.perceptor = perceptor or DirtmouthPerceptor()
         self.independent = independent
+        self.defer_before_interact = defer_before_interact
+        self._initial_checked = set()
         self._preexisting = set()
 
     def verify(self, inputs: VerificationInput) -> VerificationResult:
         if self.independent and inputs.frame is None:
             return VerificationResult(VerificationStatus.INVALID_EVIDENCE, "INVALID_FRAME",
                                       None, None, {})
+        ctx = inputs.context
+        attempts = ctx.get("interact_attempts", 0)
+        tap = ctx.get("last_tap_frame_id")
+        completed = ctx.get("last_tap_completed_at_ms")
+        task = inputs.task
+        key = (ctx.get("session_id"), task.task_id)
+        if (self.defer_before_interact and self.independent and attempts == 0
+                and key in self._initial_checked):
+            if _black(inputs.frame):
+                return VerificationResult(VerificationStatus.INVALID_EVIDENCE, "BLACK_FRAME",
+                                          None, None, {})
+            return VerificationResult(VerificationStatus.PENDING, None, None, None, {
+                "preexisting_signal": key in self._preexisting, "goal_visible": False,
+                "deferred_pre_interact": True, "interact_attempts": 0,
+                "last_tap_frame_id": tap, "last_tap_completed_at_ms": completed,
+            })
         obs = None if self.independent else inputs.observation
         if obs is None:
             obs = self.perceptor(inputs.frame)
@@ -167,18 +231,14 @@ class DirtmouthTaskVerifier:
             return VerificationResult(VerificationStatus.INVALID_EVIDENCE, obs.perception_error,
                                       None, None, {})
         frame = inputs.frame
-        if inputs.observation is not None and frame is not None:
-            if (obs.frame_id, obs.captured_at_ms, obs.source) != (
-                    frame.frame_id, frame.captured_at_ms, frame.source) or _black(frame):
-                return VerificationResult(VerificationStatus.INVALID_EVIDENCE,
+        if (inputs.observation is not None and frame is not None and (
+                (obs.frame_id, obs.captured_at_ms, obs.source) !=
+                (frame.frame_id, frame.captured_at_ms, frame.source) or _black(frame))):
+            return VerificationResult(VerificationStatus.INVALID_EVIDENCE,
                                           "INVALID_FRAME", None, None, {})
-        ctx = inputs.context
-        attempts = ctx.get("interact_attempts", 0)
-        tap = ctx.get("last_tap_frame_id")
-        completed = ctx.get("last_tap_completed_at_ms")
-        task = inputs.task
         visible = _goal_visible(task.task_id, obs)
-        key = (ctx.get("session_id"), task.task_id)
+        if self.independent and self.defer_before_interact:
+            self._initial_checked.add(key)
         if attempts == 0 and visible:
             self._preexisting.add(key)
         evidence = {"preexisting_signal": key in self._preexisting, "goal_visible": visible,

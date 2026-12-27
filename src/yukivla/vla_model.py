@@ -3,11 +3,13 @@
 import itertools
 import json
 import re
-from collections import deque
+from collections import OrderedDict, deque
 from copy import copy, deepcopy
 from dataclasses import asdict, dataclass, fields, replace
+from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
+from types import SimpleNamespace
 from zlib import crc32
 
 import cv2
@@ -33,6 +35,7 @@ class VLAConfig:
     hidden_dim: int = 256
     manifest_holdout_sha256: str | None = None
     offline_gate_passed: bool = False
+    up_cooldown_ms: int = 0
 
     def __post_init__(self):
         for f in fields(self):
@@ -41,6 +44,9 @@ class VLAConfig:
                 if v is not None and (
                     not isinstance(v, str) or not re.fullmatch("[0-9a-f]{64}", v)
                 ):
+                    raise ValueError(f.name)
+            elif f.name == "up_cooldown_ms":
+                if type(v) is not int or v < 0:
                     raise ValueError(f.name)
             elif type(v) is not f.type or (f.type is int and v < 1):
                 raise ValueError(f.name)
@@ -59,7 +65,9 @@ class VLAConfig:
 
     @classmethod
     def from_dict(cls, data):
-        if not isinstance(data, dict) or set(data) != {f.name for f in fields(cls)}:
+        if not isinstance(data, dict) or set(data) | {"up_cooldown_ms"} != {
+            f.name for f in fields(cls)
+        }:
             raise ValueError("invalid VLA config fields")
         return cls(**data)
 
@@ -84,7 +92,21 @@ def _telemetry(times, hit):
     return dict(result, total_ms=1000 * (times[-1] - times[0]), cache_hit=hit)
 
 
+def _class_weights(values):
+    if values is None:
+        return None
+    w = np.asarray(values, dtype=float)
+    if w.shape != (3,) or not np.isfinite(w).all() or (w <= 0).any():
+        raise ValueError("expected three positive finite direction weights")
+    return w
+
+
 class LinearStubVLAEngine:
+    def set_up_threshold(self, threshold):
+        self.config = replace(
+            self.config, up_threshold=threshold, offline_gate_passed=False
+        )
+
     def for_session(self):
         session = copy(self)
         session.weights = self.weights.copy()
@@ -135,6 +157,8 @@ class LinearStubVLAEngine:
         lr=1e-4,
         up_pos_weight=4.0,
         up_loss_weight=1.0,
+        up_mask=None,
+        direction_class_weights=None,
     ):
         x = np.stack(
             [self._features(f, t) for f, t in zip(frames, instructions, strict=True)]
@@ -145,9 +169,19 @@ class LinearStubVLAEngine:
         target = np.eye(3)[directions]
         scale = mask * np.asarray(weights)[:, None] / np.sum(mask)
         factor = up_loss_weight * (1 + (up_pos_weight - 1) * ups)
-        loss = -(target * logp).sum(-1) + factor * np.logaddexp(0, (1 - 2 * ups) * u)
+        ce = -(target * logp).sum(-1)
+        class_weights = _class_weights(direction_class_weights)
+        if class_weights is not None:
+            ce *= class_weights[directions]
+        # Reuse the common step scale, correcting BCE for its own valid count.
+        if up_mask is not None:
+            valid = np.minimum(mask, up_mask)
+            factor *= valid * (np.sum(mask) / max(1, valid.sum()))
+        loss = ce + factor * np.logaddexp(0, (1 - 2 * ups) * u)
         grad = np.empty_like(y)
         grad[:, :, :3] = np.exp(logp) - target
+        if class_weights is not None:
+            grad[:, :, :3] *= class_weights[directions, None]
         grad[:, :, 3] = factor * (np.exp(-np.logaddexp(0, -u)) - ups)
         if self.config.offline_gate_passed:
             self.config = replace(self.config, offline_gate_passed=False)
@@ -172,6 +206,47 @@ class _SharedModelState:
     config: VLAConfig
 
 
+@lru_cache(maxsize=32)
+def _resize_filter(src, dst, lanczos):
+    """Separable Pillow-compatible antialiasing weights for one CUDA axis."""
+    import torch
+
+    scale = src / dst
+    width = max(scale, 1.0)
+    radius = (3 if lanczos else 2) * width
+    center = (np.arange(dst)[:, None] + 0.5) * scale
+    indices = np.floor(center - radius + 0.5).astype(int) + np.arange(
+        int(np.ceil(2 * radius))
+    )
+    x = np.abs((indices + 0.5 - center) / width)
+    if lanczos:
+        weights = np.where(x < 3, np.sinc(x) * np.sinc(x / 3), 0)
+    else:
+        # Bicubic (a=-0.5) for the checkpoint's initial camera resize.
+        weights = np.where(
+            x < 1,
+            ((1.5 * x - 2.5) * x) * x + 1,
+            np.where(x < 2, -0.5 * (((x - 5) * x + 8) * x - 4), 0),
+        )
+    weights[(indices < 0) | (indices >= src)] = 0
+    weights /= weights.sum(axis=1, keepdims=True)
+    # Pillow's uint8 resampler rounds after each axis with 22 fractional bits.
+    fixed = np.rint(weights * (1 << 22)).astype(np.int32)
+    return torch.as_tensor(indices.clip(0, src - 1), device="cuda"), torch.as_tensor(
+        fixed, device="cuda"
+    )
+
+
+def _resize_axis(image, dst, lanczos):
+    import torch
+
+    if image.shape[-1] == dst:
+        return image
+    indices, weights = _resize_filter(image.shape[-1], dst, lanczos)
+    values = (image[..., indices] * weights).sum(-1, dtype=torch.int32)
+    return ((values + (1 << 21)) >> 22).clamp_(0, 255)
+
+
 class SmolVLM2VLAEngine:
     @property
     def config(self):
@@ -181,6 +256,9 @@ class SmolVLM2VLAEngine:
         import torch
         from peft import LoraConfig, get_peft_model
         from transformers import AutoModelForImageTextToText, AutoProcessor
+        from transformers.models.smolvlm.image_processing_smolvlm import (
+            get_resize_output_image_size,
+        )
 
         self._state = _SharedModelState(config)
         path = config.base_model_path
@@ -189,6 +267,16 @@ class SmolVLM2VLAEngine:
         )
         self.processor.image_processor.do_image_splitting = False
         self.processor.tokenizer.padding_side = "left"
+        proc = self.processor.image_processor
+        # Preserve intermediate uint8 rounding: a direct OpenCV reduction
+        # changes threshold decisions on existing checkpoints.
+        size = (config.height, config.width)
+        self._intermediate = get_resize_output_image_size(
+            np.empty((*size, 3), np.uint8), proc.size["longest_edge"]
+        )
+        if not proc.do_resize or proc.resample != 1:
+            raise ValueError("expected SmolVLM Lanczos image processor")
+
         base = AutoModelForImageTextToText.from_pretrained(
             path,
             dtype=torch.bfloat16,
@@ -209,6 +297,7 @@ class SmolVLM2VLAEngine:
         self.action_head = ActionHead(base.config.text_config.hidden_size, config).to(
             "cuda", torch.float32
         )
+        self._token_cache = OrderedDict()
         self.optimizer = None
         self.reset_cache()
 
@@ -216,6 +305,7 @@ class SmolVLM2VLAEngine:
         session = copy(self)
         # Tokenizers have mutable padding/truncation state. Only share model weights.
         session.processor = deepcopy(self.processor)
+        session._token_cache = self._token_cache.copy()
         session.optimizer = None
         session.reset_cache()
         return session
@@ -225,24 +315,63 @@ class SmolVLM2VLAEngine:
         self.window = ()
         self.prompt = self.tokens = None
 
-    def _process(self, windows, instructions, k):
-        from PIL import Image
+    def _prepare_pixels(self, windows, k):
+        import torch
 
-        images = [
-            [
-                Image.fromarray(cv2.cvtColor(x, cv2.COLOR_BGR2RGB)).resize(
-                    (self.config.width, self.config.height)
-                )
-                for x in _frames(window, k)
-            ]
-            for window in windows
-        ]
-        return self.processor(
-            text=["<image>" * k + format_vla_instruction(t) for t in instructions],
-            images=images,
-            padding=True,
-            return_tensors="pt",
+        proc = self.processor.image_processor
+        # Without splitting, SmolVLM squares the global image at max_image_size.
+        edge = proc.max_image_size["longest_edge"]
+
+        size = (self.config.height, self.config.width)
+        images = []
+        for window in windows:
+            for frame in _frames(window, k):
+                image = torch.as_tensor(
+                    np.ascontiguousarray(frame), device="cuda"
+                ).permute(2, 0, 1)
+                for (h, w), lanczos in (
+                    (size, False),
+                    (self._intermediate, True),
+                    ((edge, edge), True),
+                ):
+                    image = _resize_axis(image, w, lanczos)
+                    image = _resize_axis(image.transpose(1, 2), h, lanczos).transpose(
+                        1, 2
+                    )
+                images.append(image)
+        pixels = torch.stack(images).view(len(windows), k, 3, edge, edge).flip(2)
+        if proc.do_rescale:
+            pixels = (pixels.double() * proc.rescale_factor).float()
+        else:
+            pixels = pixels.float()
+        if proc.do_normalize:
+            pixels -= pixels.new_tensor(proc.image_mean)[:, None, None]
+            pixels /= pixels.new_tensor(proc.image_std)[:, None, None]
+        return SimpleNamespace(
+            pixel_values=pixels,
+            pixel_attention_mask=torch.ones((), dtype=torch.long, device="cuda").expand(
+                len(windows), k, edge, edge
+            ),
         )
+
+    def _tokenize(self, instructions, k):
+        proc = self.processor
+        text = [proc.image_token * k + format_vla_instruction(t) for t in instructions]
+        if any(t.count(proc.image_token) != k for t in text):
+            raise ValueError("unexpected image token in instruction")
+        grid = [[0] * k for _ in text]
+        prompts = proc.expand_text_with_image_tokens(text, grid, grid)
+        tokens = proc.tokenizer(prompts, padding=True, return_tensors="pt")
+        return tokens.input_ids.cuda(), tokens.attention_mask.cuda()
+
+    def _session_tokens(self, instruction, k):
+        key = instruction, k
+        if key not in self._token_cache:
+            self._token_cache[key] = self._tokenize([instruction], k)
+            if len(self._token_cache) > 16:
+                self._token_cache.popitem(last=False)
+        self._token_cache.move_to_end(key)
+        return self._token_cache[key]
 
     def _vision(self, data, images=slice(None)):
         import torch
@@ -269,12 +398,32 @@ class SmolVLM2VLAEngine:
     def forward(self, frames, instructions):
         import torch
 
-        data = self._process(frames, instructions, self.config.history_k)
+        data = self._prepare_pixels(frames, self.config.history_k)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
             hidden = self._language(
-                (data.input_ids.cuda(), data.attention_mask.cuda()), self._vision(data)
+                self._tokenize(instructions, self.config.history_k), self._vision(data)
             )
         return self._head(hidden)
+
+    def set_up_threshold(self, threshold):
+        self._state.config = replace(
+            self.config, up_threshold=threshold, offline_gate_passed=False
+        )
+
+    def _optimizer_groups(self):
+        vision = (
+            []
+            if self.config.freeze_vision
+            else list(self.base.vision_model.parameters())
+        )
+        ids = {id(p) for p in vision}
+        params = [
+            p for p in self.model.parameters() if p.requires_grad and id(p) not in ids
+        ]
+        groups = [{"params": params + list(self.action_head.parameters())}]
+        if vision:
+            groups.append({"params": vision, "vision": True})
+        return groups
 
     def train_step(
         self,
@@ -288,6 +437,9 @@ class SmolVLM2VLAEngine:
         lr=1e-4,
         up_pos_weight=4.0,
         up_loss_weight=1.0,
+        up_mask=None,
+        direction_class_weights=None,
+        vision_lr=None,
     ):
         import torch
         import torch.nn.functional as F
@@ -297,28 +449,30 @@ class SmolVLM2VLAEngine:
         if self.config.freeze_vision:
             self.base.vision_model.eval()
         if self.optimizer is None:
-            params = [p for p in self.model.parameters() if p.requires_grad]
-            self.optimizer = torch.optim.AdamW(
-                params + list(self.action_head.parameters()), lr=lr
-            )
-        else:
-            for group in self.optimizer.param_groups:
-                group["lr"] = lr
+            self.optimizer = torch.optim.AdamW(self._optimizer_groups(), lr=lr)
+        vision_rate = lr * 0.1 if vision_lr is None else vision_lr
+        for group in self.optimizer.param_groups:
+            group["lr"] = vision_rate if group.get("vision") else lr
         self.optimizer.zero_grad(set_to_none=True)
         d, u = self.forward(frames, instructions)
 
         def tensor(x):
             return torch.as_tensor(x, device="cuda", dtype=torch.float32)
 
+        class_weights = _class_weights(direction_class_weights)
         ce = F.cross_entropy(
             d.transpose(1, 2),
             torch.as_tensor(directions, device="cuda", dtype=torch.long),
+            weight=None if class_weights is None else tensor(class_weights),
             reduction="none",
         )
         bce = F.binary_cross_entropy_with_logits(
             u, tensor(ups), pos_weight=tensor(up_pos_weight), reduction="none"
         )
         valid = tensor(mask)
+        if up_mask is not None:
+            up_valid = torch.minimum(valid, tensor(up_mask))
+            bce = bce * up_valid * (valid.sum() / up_valid.sum().clamp_min(1))
         loss = (
             (ce + up_loss_weight * bce) * valid * tensor(weights)[:, None]
         ).sum() / valid.sum()
@@ -354,11 +508,10 @@ class SmolVLM2VLAEngine:
         if self.model.training:
             self.model.eval()
         with torch.inference_mode():
-            data = self._process(
-                [frames], [instruction], 1 if hit else self.config.history_k
-            )
+            data = self._prepare_pixels([frames], 1 if hit else self.config.history_k)
             if not hit:
-                self.tokens = data.input_ids.cuda(), data.attention_mask.cuda()
+                self.tokens = self._session_tokens(instruction, self.config.history_k)
+            torch.cuda.synchronize()
             ready = perf_counter()
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 # Fixed ViT batch shape avoids BF16 rounding differences on cold windows.

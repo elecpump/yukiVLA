@@ -344,6 +344,22 @@ def _predict(policy, condition, entry, rows, history):
         yield pred
 
 
+def episode_counts(e, annotated, truth, times, preds):
+    """Score a replay or cached predictions against the original event timestamps."""
+    duration = max(
+        1, read_json(Path(e["path"]) / "meta.json")["duration_ms"] - times[0]
+    )
+    return _counts(
+        truth,
+        preds,
+        times,
+        dirtmouth_task_spec(e["task_id"]),
+        100,
+        [t for _, up in annotated for t in up],
+        duration,
+    )
+
+
 def evaluate_manifest_split(
     manifest,
     split,
@@ -376,6 +392,7 @@ def evaluate_manifest_split(
     total = Counter()
     slices = {k: Counter() for k in SLICES}
     tasks = {}
+    sessions = {}
     for e, condition in zip(entries, conditions):
         if hasattr(predictor, "reset"):
             predictor.reset()
@@ -390,18 +407,7 @@ def evaluate_manifest_split(
                 _steps(p)[:horizon]
                 for p in _predict(predictor, condition, e, rows, history)
             ]
-        duration = max(
-            1, read_json(Path(e["path"]) / "meta.json")["duration_ms"] - times[0]
-        )
-        counts = _counts(
-            truth,
-            preds,
-            times,
-            dirtmouth_task_spec(e["task_id"]),
-            100,
-            [t for _, up in annotated for t in up],
-            duration,
-        )
+        counts = episode_counts(e, annotated, truth, times, preds)
         if negatives_by_episode:
             _check_negatives(
                 counts,
@@ -411,11 +417,13 @@ def evaluate_manifest_split(
             )
         total.update(counts)
         slices[e["slice"]].update(counts)
+        sessions.setdefault(e["recording_session_id"], Counter()).update(counts)
         tasks.setdefault(e["task_id"], Counter()).update(counts)
     report = {
         "split": split,
         "overall": _report(total),
         "per_slice": {k: _report(c) if c else None for k, c in slices.items()},
+        "per_session": {k: _report(c) for k, c in sessions.items()},
         "per_task": {k: _report(c) for k, c in tasks.items()},
     }
     if isinstance(predictor, ShuffledInstructionPolicy):

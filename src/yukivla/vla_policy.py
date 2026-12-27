@@ -4,7 +4,7 @@ from copy import copy
 
 from .contracts import Source
 from .contracts_v2 import PolicyInput, PolicyOutput
-from .vla_action import decode_logits_to_chunk, format_vla_instruction
+from .vla_action import CausalUpCooldown, format_vla_instruction
 
 
 class VLAPolicy:
@@ -25,6 +25,7 @@ class VLAPolicy:
 
     def reset(self):
         self.engine.reset_cache()
+        self._cooldown = CausalUpCooldown()
         self._previous = None
         self._last_encoded_frame = None
         self._history = ()
@@ -75,9 +76,12 @@ class VLAPolicy:
         self._last_encoded_frame = latest
         self._history = tuple(frames[1 - cfg.history_k :]) if cfg.history_k > 1 else ()
         self._telemetry = telemetry
-        chunk, info = decode_logits_to_chunk(
+        if reset:
+            self._cooldown.reset()
+        chunk, info = self._cooldown.decode(
             d,
             u,
+            cooldown_ms=cfg.up_cooldown_ms,
             task=inputs.task,
             decision_id=inputs.progress_snapshot.get("decision_id", latest.frame_id),
             source_frame_id=latest.frame_id,

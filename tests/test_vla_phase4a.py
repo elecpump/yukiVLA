@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import random
 from dataclasses import replace
 from pathlib import Path
 from threading import Event
@@ -19,6 +20,7 @@ from yukivla.contracts_v2 import (
     SceneObservation,
     validate_chunk_against_task,
 )
+from yukivla.eval_suites import verify_anti_leakage
 from yukivla.executor_v2 import MultiKeyExecutor
 from yukivla.hk_dirtmouth import (
     DirtmouthPerceptor,
@@ -28,6 +30,7 @@ from yukivla.hk_dirtmouth import (
 from yukivla.recorder import Recorder
 from yukivla.runtime_v2 import LiveRunnerV2
 from yukivla.vla_action import (
+    CausalUpCooldown,
     build_vla_samples,
     decode_logits_to_chunk,
     format_vla_instruction,
@@ -58,20 +61,42 @@ def packet(i, t=None):
     not importlib.util.find_spec("torch") or not Path(".venv-gpu/smol").is_dir(),
     reason="requires GPU environment and local SmolVLM2",
 )
-def test_blackwell(tmp_path):
+@pytest.mark.parametrize("freeze", [True, False])
+def test_blackwell(tmp_path, freeze):
     import torch
 
     if not torch.cuda.is_available():
         pytest.skip("CUDA unavailable")
-    engine = SmolVLM2VLAEngine(VLAConfig())
+    engine = SmolVLM2VLAEngine(VLAConfig(freeze_vision=freeze))
     frames = [packet(i) for i in range(3)]
     batch = [[x.image for x in frames[:2]], [x.image for x in frames[1:]]]
+    from PIL import Image
+
+    rgb = np.random.default_rng(12).integers(0, 256, (720, 1280, 3), dtype=np.uint8)
+    reference = engine.processor(
+        text=["<image><image>left"],
+        images=[[Image.fromarray(rgb).resize((448, 252))] * 2],
+        padding=True,
+        return_tensors="pt",
+    )
+    pixels = engine._prepare_pixels([[rgb[:, :, ::-1]]], 2)
+    assert torch.equal(pixels.pixel_values.cpu(), reference.pixel_values)
+    assert torch.equal(
+        pixels.pixel_attention_mask.cpu(), reference.pixel_attention_mask
+    )
+    tokens = engine._session_tokens("left", 2)
+    assert torch.equal(tokens[0].cpu(), reference.input_ids)
+    engine.reset_cache()
+    assert engine._session_tokens("left", 2) is tokens
     norm = engine.action_head[0].weight
     adapter = next(p for n, p in engine.model.named_parameters() if "lora_B" in n)
     assert norm.dtype == adapter.dtype == torch.float32
     before = norm.detach().clone(), adapter.detach().clone()
     losses = []
-    for _ in range(3):
+    vision = next(engine.base.vision_model.parameters())
+    initial = vision.detach().clone()
+    for step in range(3):
+        rate = 5e-6 if step else None
         loss = engine.train_step(
             batch,
             ["Walk left", TASK.instruction],
@@ -79,7 +104,15 @@ def test_blackwell(tmp_path):
             np.array([[0.0, 0.0, 0.0, 1.0]] * 2),
             np.ones((2, 4)),
             np.ones(2),
+            vision_lr=rate,
+            up_mask=None if freeze else np.zeros((2, 4)),
+            direction_class_weights=None if freeze else [1, 2, 3],
         )
+        if not freeze:
+            groups = engine.optimizer.param_groups
+            assert len(groups) == 2 and groups[1]["lr"] == pytest.approx(rate or 1e-5)
+            assert groups[0]["lr"] == 1e-4
+            assert vision.dtype == vision.grad.dtype == torch.float32
         losses.append(loss)
         assert np.isfinite(loss)
         grads = [p.grad for n, p in engine.model.named_parameters() if "lora_B" in n]
@@ -88,6 +121,8 @@ def test_blackwell(tmp_path):
     assert losses[-1] < losses[0]
     assert not torch.equal(before[0], norm) and not torch.equal(before[1], adapter)
     save_vla_checkpoint(engine, tmp_path)
+    assert (tmp_path / "vision.pt").exists() == (not freeze)
+    assert torch.equal(initial, vision) == freeze
     expected = engine.predict_step(batch[0], TASK.instruction)[0]
     del engine
     # Simulate a successful external gate before loading for continued training.
@@ -98,6 +133,7 @@ def test_blackwell(tmp_path):
         encoding="utf8",
     )
     loaded = load_vla_checkpoint(tmp_path)
+    assert torch.equal(vision, next(loaded.base.vision_model.parameters()))
     policy = VLAPolicy(loaded).for_session()
     policy.require_live_gate()
     np.testing.assert_allclose(
@@ -137,6 +173,10 @@ def test_blackwell(tmp_path):
     assert not policy.engine.config.offline_gate_passed
     save_vla_checkpoint(loaded, tmp_path / "continued")
     assert not load_vla_checkpoint(tmp_path / "continued").config.offline_gate_passed
+    if not freeze:
+        torch.save({"invalid": torch.tensor(float("nan"))}, tmp_path / "vision.pt")
+        with pytest.raises(ValueError, match="invalid checkpoint weights"):
+            load_vla_checkpoint(tmp_path)
 
 
 STUB = VLAConfig(backend="linear_stub")
@@ -330,7 +370,15 @@ def test_leakage_and_reset():
 
 def test_config_and_corruption(tmp_path):
     assert VLAConfig.from_json(STUB.to_json()) == STUB
+    legacy = STUB.to_dict()
+    del legacy["up_cooldown_ms"]
+    assert VLAConfig.from_dict(legacy) == STUB
+    with pytest.raises(ValueError):
+        VLAConfig.from_dict(dict(legacy, typo=1))
     for changes in [
+        {"up_cooldown_ms": -1},
+        {"up_cooldown_ms": True},
+        {"up_cooldown_ms": 1.0},
         {"schema_version": 1},
         {"extra": True},
         {"history_k": True},
@@ -605,3 +653,372 @@ def test_complete_window_cache_matches_cold():
         )
         for a, b in zip(engine.logits, cold[:2]):
             np.testing.assert_array_equal(a, b)
+
+
+def test_train_windows(tmp_path, monkeypatch):
+    _, manifest = pilot(tmp_path)
+    entries = ds.read_json(manifest)["splits"]["train"]
+    original = ds.trajectory
+
+    def trajectory(entry):
+        rows = original(entry)
+        for i, row in enumerate(rows):
+            row["held_keys"] = ["RIGHT"] if entry == entries[0] and i == 0 else []
+            row["events_in_window"] = (
+                [{"key": "UP", "event_type": "KEY_DOWN", "at_ms": 150}]
+                if i == 3
+                else []
+            )
+        return rows
+
+    monkeypatch.setattr(ds, "trajectory", trajectory)
+    baseline = build_vla_samples(manifest)
+    assert len(baseline) == 7 * len(entries)
+    narrow = build_vla_samples(
+        manifest, zero_move_pre_up_frames=1, max_post_up_frames=1
+    )
+    assert narrow[:5] == baseline[:5]
+    assert [s.frame_index for s in narrow[5:]] == [2, 3, 4] * (len(entries) - 1)
+    assert narrow[5].frame_paths == baseline[9].frame_paths
+    with pytest.raises(ValueError, match="conflicts"):
+        build_vla_samples(manifest, zero_move_pre_up_frames=0, exclude_zero_move=True)
+    assert all(s.up_mask == s.step_mask for s in baseline)
+    samples = build_vla_samples(
+        manifest,
+        horizon_h=8,
+        exclude_zero_move=True,
+        max_post_up_frames=1,
+        up_dilate_pre=1,
+        up_ignore_pre=1,
+        up_ignore_post=2,
+    )
+    assert [s.frame_index for s in samples] == list(range(5))
+    assert samples[0].up_targets == (0, 0, 1, 1, 0, 0, 0, 0)
+    assert samples[0].up_mask == (1, 0, 1, 1, 0, 0, 1, 0)
+    assert samples[-1].up_mask == (0, 0, 1, 0, 0, 0, 0, 0)
+    assert samples[-1].step_mask[:4] == (1, 1, 1, 0)
+    assert len(build_vla_samples(manifest, max_post_up_frames=0)) == 4 * len(entries)
+    for key in (
+        "max_post_up_frames",
+        "up_dilate_pre",
+        "up_ignore_pre",
+        "up_ignore_post",
+    ):
+        with pytest.raises(ValueError):
+            build_vla_samples(manifest, **{key: -1})
+    for split in ("val", "holdout"):
+        for kwargs in (
+            {"exclude_zero_move": True},
+            {"history_dt_range": (25, 150)},
+            {"zero_move_pre_up_frames": 0},
+            {"max_post_up_frames": 0},
+            {"up_dilate_pre": 1},
+        ):
+            with pytest.raises(ValueError, match="train-only"):
+                build_vla_samples(manifest, split, allow_holdout=True, **kwargs)
+
+
+def test_separate_losses():
+    args = (
+        [[packet(0).image]],
+        ["left"],
+        np.array([[0, 1, 2, 0]]),
+        np.zeros((1, 4)),
+        np.array([[1.0, 1.0, 1.0, 0.0]]),
+        np.ones(1),
+    )
+
+    def run(**kwargs):
+        engine = LinearStubVLAEngine(STUB)
+        engine.weights.fill(0)
+        loss = engine.train_step(*args, lr=1.0, **kwargs)
+        return loss, engine.weights[-1].reshape(4, 4)
+
+    loss, grad = run()
+    equal, other = run(up_mask=args[4])
+    assert equal == loss
+    np.testing.assert_array_equal(grad, other)
+    weighted, update = run(up_mask=[[0, 1, 0, 1]], direction_class_weights=[1, 2, 3])
+    assert weighted == pytest.approx(2 * np.log(3) + np.log(2))
+    np.testing.assert_allclose(update[:3, :3], grad[:3, :3] * np.arange(1, 4)[:, None])
+    np.testing.assert_allclose(update[:, 3], [0, -0.5, 0, 0])
+    zero, update = run(up_mask=np.zeros((1, 4)))
+    assert zero == pytest.approx(np.log(3))
+    assert not update[:, 3].any()
+    for bad in ([1, 2], [1, 0, 1], [1, np.inf, 2], [1, 2, np.nan]):
+        with pytest.raises(ValueError):
+            run(direction_class_weights=bad)
+
+
+@pytest.mark.parametrize("mode,power", [("inv", -1.0), ("sqrt_inv", -0.5)])
+def test_training_schedule(tmp_path, monkeypatch, mode, power):
+    _, path = pilot(tmp_path)
+    rates = []
+    original = LinearStubVLAEngine.train_step
+
+    def track(self, *args, **kwargs):
+        rates.append(kwargs["lr"])
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(LinearStubVLAEngine, "train_step", track)
+    metrics = vla_train.train_bc(
+        path,
+        tmp_path / "run",
+        replace(STUB, horizon_h=1),
+        epochs=6,
+        batch_size=1000,
+        lr=0.01,
+        dir_class_balance=mode,
+        lr_schedule="cosine",
+        warmup_ratio=0.3,
+        min_lr_ratio=0.2,
+    )
+    expected = np.array([2, 4, 1]) ** power
+    np.testing.assert_allclose(
+        metrics["direction_class_weights"], expected / expected.mean()
+    )
+    np.testing.assert_allclose(
+        rates,
+        0.01
+        * np.array([0.5, 1, 0.6 + 0.4 / np.sqrt(2), 0.6, 0.6 - 0.4 / np.sqrt(2), 0.2]),
+    )
+    assert vla_train._lr_multiplier(0, 1, "cosine", 0, 0.1) == 1
+
+
+def test_calibration(tmp_path, monkeypatch):
+    _, path = pilot(tmp_path)
+    splits = ds.read_json(path)["splits"]
+    frozen = {Path(e["path"]) for e in splits["holdout"]}
+    original = Path.open
+
+    def guarded(self, *args, **kwargs):
+        assert not frozen.intersection(self.parents)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded)
+    calls = []
+
+    def predict(self, frames, instruction, *, reset_cache):
+        calls.append(reset_cache)
+        # Last frame has probability 0.231, all others below the grid.
+        return np.zeros((4, 3)), np.full(4, -1.2 if len(calls) % 7 == 0 else -6.0), {}
+
+    monkeypatch.setattr(LinearStubVLAEngine, "predict_step", predict)
+    out = tmp_path / "training"
+    metrics = vla_train.train_bc(path, out, STUB, epochs=1, calibrate_up_threshold=True)
+    assert calls == ([True] + [False] * 6) * len(splits["val"])
+    assert metrics["epochs"][0]["val"]["up_event_f1"] == 1
+    assert (
+        metrics["up_threshold"]
+        == read_vla_checkpoint_config(out / "best").up_threshold
+        == 0.2
+    )
+    assert metrics == ds.read_json(out / "train_metrics.json")
+
+
+def test_vision_groups_and_cli(monkeypatch):
+    from types import SimpleNamespace
+
+    vision, adapter, head = [SimpleNamespace(requires_grad=True) for _ in range(3)]
+    engine = object.__new__(SmolVLM2VLAEngine)
+    engine.base = SimpleNamespace(
+        vision_model=SimpleNamespace(parameters=lambda: [vision])
+    )
+    engine.model = SimpleNamespace(parameters=lambda: [vision, adapter])
+    engine.action_head = SimpleNamespace(parameters=lambda: [head])
+
+    def train(manifest, output, config, **kwargs):
+        assert not config.freeze_vision and kwargs["vision_lr"] == 1e-5
+        engine._state = SimpleNamespace(config=config)
+        groups = engine._optimizer_groups()
+        assert groups[1]["params"][0] is vision
+        assert list(map(id, groups[0]["params"])) == [id(adapter), id(head)]
+        engine.set_up_threshold(0.15)
+        assert engine.config.up_threshold == 0.15
+        return {}
+
+    monkeypatch.setattr(vla_train, "train_bc", train)
+    assert (
+        vla_train.main(
+            [
+                "--manifest",
+                "m",
+                "--output",
+                "o",
+                "--unfreeze-vision",
+                "--vision-lr",
+                "1e-5",
+            ]
+        )
+        == 0
+    )
+
+
+def test_recovery_prefix(tmp_path):
+    _, path = pilot(tmp_path)
+    full = build_vla_samples(path, up_ignore_pre=2)
+    key = full[0].episode_id
+    filtered = build_vla_samples(path, recovery_boundaries={key: 200}, up_ignore_pre=2)
+    assert filtered == [
+        s for s in full if s.episode_id != key or s.capture_start_ms >= 200
+    ]
+    assert filtered[0].frame_paths == (full[3].frame_paths[-1], full[4].frame_paths[-1])
+    with pytest.raises(ValueError, match="train-only"):
+        build_vla_samples(path, "val", recovery_boundaries={})
+    for v in (-1, True, 1.0, "200"):
+        with pytest.raises(ValueError):
+            build_vla_samples(path, recovery_boundaries={key: v})
+
+
+def test_recovery_summaries(tmp_path, monkeypatch):
+    csv = tmp_path / "a.csv"
+    csv.write_text("episode_id,recovery_start_ms\na,100\nb,\n", encoding="utf-8-sig")
+    direct = tmp_path / "b.json"
+    direct.write_text('{"a":100,"b":0}')
+    accepted = tmp_path / "c.json"
+    accepted.write_text('{"accepted":[{"episode_id":"c","recovery_start_ms":150}]}')
+    expected = {"a": 100, "b": 0, "c": 150}
+    assert vla_train.load_recovery_boundaries([csv, direct, accepted]) == expected
+
+    def train(manifest, output, config, **kwargs):
+        assert config.up_cooldown_ms == 180
+        assert kwargs["recovery_boundaries"] == expected
+
+    monkeypatch.setattr(vla_train, "train_bc", train)
+    vla_train.main(
+        [
+            "--manifest",
+            "m",
+            "--output",
+            "o",
+            "--up-cooldown-ms",
+            "180",
+            "--recovery-summary",
+            str(csv),
+            str(direct),
+            "--recovery-summary",
+            str(accepted),
+        ]
+    )
+    for invalid in (101, -1, True, 100.0, "100", None):
+        direct.write_text(json.dumps({"a": invalid}))
+        with pytest.raises(ValueError):
+            vla_train.load_recovery_boundaries([csv, direct])
+
+
+def test_causal_up_cooldown():
+    tracker = CausalUpCooldown()
+    for t, expected in [(50, True), (149, False), (150, True), (40, True)]:
+        chunk, _ = tracker.decode(
+            np.zeros((4, 3)),
+            np.ones(4),
+            task=TASK,
+            decision_id=1,
+            source_frame_id=1,
+            source_captured_at_ms=t,
+            cooldown_ms=100,
+            up_threshold=0,
+        )
+        assert bool(chunk.steps[0].taps) == expected
+    tracker.reset()
+    assert tracker.last_up_ms is None
+
+    cfg = replace(STUB, up_cooldown_ms=100, up_threshold=0.0)
+    policy = VLAPolicy(Spy(cfg))
+
+    def tap(i, session=1, text="left", worker=policy):
+        inputs = PolicyInput(
+            TASK,
+            text,
+            frames=(packet(i - 1), packet(i)),
+            progress_snapshot={"session_id": session, "interact_attempts": 999},
+        )
+        return bool(worker.decide(inputs).action_chunk.steps[0].taps)
+
+    assert tap(1)
+    child = policy.for_session()
+    assert tap(2, worker=child)
+    assert not tap(2)
+    assert tap(3)
+    assert not tap(4)
+    policy.reset()
+    assert tap(4)
+    assert tap(5, session=2)
+    assert tap(6, session=2, text="right")
+    assert tap(5, session=2, text="right")
+    assert verify_anti_leakage(VLAPolicy(LinearStubVLAEngine(cfg)))["gate_passed"]
+
+
+@pytest.mark.parametrize("calibrate", [False, True])
+def test_session_validation(tmp_path, monkeypatch, calibrate):
+    _, path = pilot(tmp_path)
+    entries = ds.read_json(path)["splits"]["val"]
+    calls = []
+    streams = []
+    original = ev.episode_counts
+
+    def predict(self, frames, instruction, *, reset_cache):
+        calls.append(reset_cache)
+        direction = 1 if instruction == entries[0]["instruction"] else 2
+        return np.eye(3)[[direction] * 4], np.full(4, 10.0), {}
+
+    def record(entry, annotated, truth, times, preds):
+        counts = original(entry, annotated, truth, times, preds)
+        streams.append(
+            (
+                entry["recording_session_id"],
+                [i for i, p in enumerate(preds) if p[0].taps],
+                ev._report(counts),
+            )
+        )
+        return counts
+
+    monkeypatch.setattr(LinearStubVLAEngine, "predict_step", predict)
+    monkeypatch.setattr(ev, "episode_counts", record)
+    out = tmp_path / "training"
+    cfg = replace(STUB, up_cooldown_ms=150)
+    vla_train.train_bc(path, out, cfg, epochs=1, calibrate_up_threshold=calibrate)
+    epoch = ds.read_json(out / "train_metrics.json")["epochs"][0]
+    assert len(calls) == 7 * len(entries)
+    assert len(streams) == len(entries) * (18 if calibrate else 1)
+    assert all(indices == [0, 3, 6] for _, indices, _ in streams)
+    expected = {key: report for key, _, report in streams}
+    assert len(expected) == 2 and epoch["val_by_session"] == expected
+    streams.clear()
+    report = ev.evaluate_manifest_split(
+        path, "val", VLAPolicy(load_vla_checkpoint(out / "best")), history=2
+    )
+    assert report["overall"] == epoch["val"]
+    assert report["per_session"] == expected
+    assert all(indices == [0, 3, 6] for _, indices, _ in streams)
+
+
+def test_history_and_shared_shift(tmp_path):
+    _, manifest = pilot(tmp_path)
+    for dt in [(0, 5), (40, 39), (1.2, 3)]:
+        with pytest.raises(ValueError):
+            build_vla_samples(manifest, history_dt_range=dt)
+    for frac in [-0.01, 0.21]:
+        with pytest.raises(ValueError, match="aug_shift"):
+            vla_train.train_bc(manifest, tmp_path, aug_shift_x_frac=frac)
+    samples = build_vla_samples(manifest, history_k=3, history_dt_range=(80, 120))
+    sample = samples[6]
+    # Seed 42 draws 105.6 ms. The nearest timestamps are 100, 200 and 300.
+    expected = tuple(samples[i].frame_paths[-1] for i in (2, 4, 6))
+    for _ in range(2):
+        assert vla_train._history_paths(sample, random.Random(42)) == expected
+    pair = build_vla_samples(manifest, history_dt_range=(110, 110))[6]
+    assert vla_train._history_paths(pair, random.Random(1)) == expected[1:]
+    plain = vla_train._batch([pair], rng=random.Random(1))[0][0]
+    shifted = vla_train._batch([pair], rng=random.Random(1), aug_shift_x_frac=0.1)[0][0]
+    for before, after in zip(plain, shifted, strict=True):
+        np.testing.assert_array_equal(
+            after, before[:, np.maximum(0, np.arange(64) - 4)]
+        )
+    for split in ("val", "holdout"):
+        sample = build_vla_samples(manifest, split, allow_holdout=True)[1]
+        assert not sample.history_candidates
+        img = vla_train._batch([sample])[0][0][-1]
+        np.testing.assert_array_equal(
+            img, vla_train.cv2.imread(str(sample.frame_paths[-1]))
+        )

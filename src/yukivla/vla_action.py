@@ -1,5 +1,7 @@
 """CPU-only frame windows and factorized action decoding."""
 
+from bisect import bisect_left
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +36,7 @@ def decode_logits_to_chunk(
     up_threshold=0.5,
     step_duration_ms=50,
     chunk_id=None,
+    suppress_up_ms=0,
 ) -> tuple[ActionChunk, dict]:
     d, u = (np.asarray(x, dtype=np.float64) for x in (dir_logits, up_logits))
     if u.ndim != 1 or not u.size or d.shape != (u.size, 3):
@@ -52,6 +55,9 @@ def decode_logits_to_chunk(
         probs = np.exp(d - d.max(axis=1, keepdims=True))
         probs /= probs.sum(axis=1, keepdims=True)
         up = np.exp(-np.logaddexp(0, -u))
+    emit_up = up >= up_threshold
+    if suppress_up_ms > 0:
+        emit_up[: (suppress_up_ms + step_duration_ms - 1) // step_duration_ms] = False
     if chunk_id is None:
         chunk_id = f"vla-{decision_id}-{source_frame_id}"
     deadline = source_captured_at_ms + task.decision_timeout_ms
@@ -62,8 +68,8 @@ def decode_logits_to_chunk(
         # The first deadline includes inference. Only the second step starts
         # at a scheduled boundary, potentially one watchdog tick late.
         hold = task.default_tap_hold_ms
-        first_hold = hold if up[0] >= up_threshold else 0
-        reserve = hold + 20 if up[1] >= up_threshold else 1
+        first_hold = hold if emit_up[0] else 0
+        reserve = hold + 20 if emit_up[1] else 1
         inference_allowance = min(150, task.inference_timeout_ms)
         first_duration = max(
             inference_allowance + first_hold, min(step_duration_ms, budget // 2)
@@ -73,7 +79,7 @@ def decode_logits_to_chunk(
     for i, index in enumerate(d.argmax(axis=1)):
         action_id = f"{chunk_id}-{i}"
         taps = ()
-        if up[i] >= up_threshold:
+        if emit_up[i]:
             taps = (
                 KeyTapSpec(
                     "UP",
@@ -107,6 +113,30 @@ def decode_logits_to_chunk(
     }
 
 
+@dataclass
+class CausalUpCooldown:
+    """Only step zero is an emitted decision. Later steps are forecasts."""
+
+    last_up_ms: int | None = None
+
+    def reset(self):
+        self.last_up_ms = None
+
+    def decode(self, d, u, *, source_captured_at_ms, cooldown_ms, **kwargs):
+        t = source_captured_at_ms
+        if self.last_up_ms is not None and t < self.last_up_ms:
+            self.reset()
+        remaining = (
+            0 if self.last_up_ms is None else cooldown_ms - (t - self.last_up_ms)
+        )
+        chunk, info = decode_logits_to_chunk(
+            d, u, source_captured_at_ms=t, suppress_up_ms=remaining, **kwargs
+        )
+        if any(tap.key == "UP" for tap in chunk.steps[0].taps):
+            self.last_up_ms = t
+        return chunk, info
+
+
 @dataclass(frozen=True)
 class VLASample:
     episode_id: str
@@ -119,6 +149,9 @@ class VLASample:
     up_targets: tuple[float, ...]
     step_mask: tuple[float, ...]
     sample_weight: float
+    up_mask: tuple[float, ...] = ()
+    history_candidates: tuple[tuple[int, Path], ...] = ()
+    history_dt_range: tuple[int, int] | None = None
 
 
 def build_vla_samples(
@@ -132,11 +165,49 @@ def build_vla_samples(
     verify_files=False,
     transition_radius=1,
     transition_boost=4.0,
+    history_dt_range: tuple[int, int] | None = None,
+    zero_move_pre_up_frames: int | None = None,
+    exclude_zero_move: bool = False,
+    max_post_up_frames: int | None = None,
+    up_dilate_pre: int = 0,
+    up_ignore_pre: int = 0,
+    up_ignore_post: int = 0,
+    recovery_boundaries: Mapping[str, int] | None = None,
 ):
     if split not in ("train", "val", "holdout") or (
         split == "holdout" and allow_holdout is not True
     ):
         raise ValueError("invalid split or unauthorized holdout")
+    windows = (up_dilate_pre, up_ignore_pre, up_ignore_post)
+    if history_dt_range is not None and (
+        not isinstance(history_dt_range, tuple)
+        or len(history_dt_range) != 2
+        or any(type(n) is not int for n in history_dt_range)
+        or not 0 < history_dt_range[0] <= history_dt_range[1]
+    ):
+        raise ValueError("expected positive ordered history dt range")
+    if zero_move_pre_up_frames is not None:
+        if exclude_zero_move:
+            raise ValueError("zero_move_pre_up_frames conflicts with exclude_zero_move")
+        windows += (zero_move_pre_up_frames,)
+    if max_post_up_frames is not None:
+        windows += (max_post_up_frames,)
+    if any(type(n) is not int or n < 0 for n in windows):
+        raise ValueError("frame counts must be nonnegative integers")
+    if split != "train" and (
+        exclude_zero_move
+        or history_dt_range is not None
+        or zero_move_pre_up_frames is not None
+        or max_post_up_frames is not None
+        or any(windows)
+        or recovery_boundaries is not None
+    ):
+        raise ValueError("sample filtering and UP windows are train-only")
+    if recovery_boundaries is not None and (
+        not isinstance(recovery_boundaries, Mapping)
+        or any(type(v) is not int or v < 0 for v in recovery_boundaries.values())
+    ):
+        raise ValueError("invalid recovery boundary")
     if min(history_k, horizon_h) < 1:
         raise ValueError("invalid window")
     m = ds.verify_manifest(manifest, verify_files=verify_files)
@@ -160,6 +231,8 @@ def build_vla_samples(
                 continue
             if type(boundary) is not int or boundary < 0:
                 raise ValueError("invalid takeover boundary")
+        if recovery_boundaries is not None:
+            boundary = max(boundary, recovery_boundaries.get(e["episode_id"], 0))
         rows = ds.trajectory(e)
         paths = [Path(e["path"]) / r["image_path"] for r in rows]
         weights, _ = ds.compute_transition_weights(
@@ -168,10 +241,48 @@ def build_vla_samples(
         targets = [
             (DIRECTIONS.index(d), float(bool(up)), 1.0) for d, up in ds.labels(rows)
         ]
+        stationary = not any(d for d, _, _ in targets)
+        if exclude_zero_move and stationary:
+            continue
+        events = [i for i, (_, up, _) in enumerate(targets) if up]
+        first = 0
+        if stationary and zero_move_pre_up_frames is not None:
+            if not events:
+                continue
+            first = max(0, events[0] - zero_move_pre_up_frames)
+        end = len(rows)
+        if events and max_post_up_frames is not None:
+            end = min(end, events[-1] + 1 + max_post_up_frames)
+
+        # Work in episode coordinates so overlapping horizons agree. Positives
+        # win over ignored neighbors even for closely spaced interactions.
+        up_valid = [1.0] * len(rows)
+        for i in events:
+            start = max(0, i - up_dilate_pre)
+            for j in range(start, i + 1):
+                targets[j] = (targets[j][0], 1.0, 1.0)
+            for j in range(max(0, start - up_ignore_pre), start):
+                up_valid[j] = 0.0
+            for j in range(i + 1, min(len(rows), i + 1 + up_ignore_post)):
+                up_valid[j] = 0.0
+        up_valid = [max(v, target[1]) for v, target in zip(up_valid, targets)]
+        up_valid.extend([0.0] * (horizon_h - 1))
         targets.extend([(0, 0.0, 0.0)] * (horizon_h - 1))
-        for i, row in enumerate(rows):
+        timeline = ()
+        if history_dt_range and history_k > 1:
+            times = [r["capture_start_ms"] for r in rows]
+            timeline = tuple(zip(times, paths))
+        for i, row in enumerate(rows[first:end], first):
             if row["capture_start_ms"] < boundary:
                 continue
+            candidates = ()
+            if timeline:
+                earliest = row["capture_start_ms"] - history_dt_range[1] * (
+                    history_k - 1
+                )
+                # Include the preceding neighbor for nearest-time selection across gaps.
+                left = max(0, bisect_left(times, earliest) - 1)
+                candidates = timeline[left:i] or timeline[:1]
             samples.append(
                 VLASample(
                     e["episode_id"],
@@ -182,6 +293,9 @@ def build_vla_samples(
                     format_vla_instruction(e["instruction"]),
                     *zip(*targets[i : i + horizon_h]),
                     weights[i],
+                    tuple(up_valid[i : i + horizon_h]),
+                    candidates,
+                    history_dt_range,
                 )
             )
     return samples

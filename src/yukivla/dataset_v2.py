@@ -215,7 +215,7 @@ def _groups(entries):
     return list(groups.values())
 
 
-def _split(entries, frozen):
+def _split(entries, frozen, pins=None):
     groups = _groups(entries)
     random.Random(42).shuffle(groups)
     holdout, pool = [], []
@@ -239,7 +239,7 @@ def _split(entries, frozen):
     if frozen is not None:
         if len(holdout) != len(frozen):
             raise ValueError("missing frozen holdout")
-    else:
+    elif pins is None:
         for group in pool.copy():
             if len(pool) <= 2 or len(holdout) >= max(1, round(0.2 * len(entries))):
                 break
@@ -248,6 +248,22 @@ def _split(entries, frozen):
                 pool.remove(group)
     if not holdout or len(pool) < 2:
         raise ValueError("need independent train, val and eligible holdout groups")
+    if pins is not None:
+        train, val = pins
+        sessions = {e["recording_session_id"] for group in pool for e in group}
+        if sessions != train | val:
+            raise ValueError(
+                f"unpinned or missing sessions: {sessions ^ (train | val)}"
+            )
+        result = {"train": [], "val": [], "holdout": holdout}
+        for group in pool:
+            targets = {
+                "train" if e["recording_session_id"] in train else "val" for e in group
+            }
+            if len(targets) != 1:
+                raise ValueError("parent_trajectory_id links pinned splits")
+            result[targets.pop()].extend(group)
+        return result
     n = max(1, round(0.2 * len(pool)))
     return {
         "train": [e for group in pool[n:] for e in group],
@@ -346,9 +362,52 @@ def _write(path, data, mode="w"):
         json.dump(data, f, ensure_ascii=False, indent=2)
 
 
-def build_dataset_manifest(episodes_dir, output, frozen_holdout=None):
+def _protected_path(path, protected):
+    if not protected:
+        return False
+    resolved = path.resolve()
+    return resolved in protected or any(
+        parent in protected for parent in resolved.parents
+    )
+
+
+def _audit_scope(splits, scope):
+    if scope == "all":
+        return splits
+    if scope != "train_val_only":
+        raise ValueError("unknown near_duplicates_scope")
+    protected = {Path(e["path"]).resolve() for e in splits["holdout"]}
+    locked = {e[k] for e in splits["holdout"] for k in IDS}
+    subset = {k: splits[k] for k in ("train", "val")}
+    for entries in subset.values():
+        for e in entries:
+            check_correction(e, locked)
+            if _protected_path(Path(e["path"]), protected):
+                raise ValueError("frozen path collision")
+    return subset
+
+
+def build_dataset_manifest(
+    episodes_dir,
+    output,
+    frozen_holdout=None,
+    *,
+    extra_episode_dirs=(),
+    train_sessions=None,
+    val_sessions=None,
+    blocked_spawn_buckets=(),
+    reuse_frozen_holdout=False,
+):
+    pins = None
+    if train_sessions is not None or val_sessions is not None:
+        train, val = set(train_sessions or ()), set(val_sessions or ())
+        if not train or not val or train & val:
+            raise ValueError("both session sets must be non-empty and disjoint")
+        pins = train, val
     output = Path(output).resolve()
     previous = read_json(output) if output.is_file() else None
+    if reuse_frozen_holdout and not (previous or frozen_holdout):
+        raise ValueError("reuse requires a frozen holdout")
     side = (
         Path(frozen_holdout).resolve()
         if frozen_holdout
@@ -361,12 +420,32 @@ def build_dataset_manifest(episodes_dir, output, frozen_holdout=None):
     frozen = _frozen(side) if previous or frozen_holdout or side.exists() else None
     if previous and previous["holdout_sha256"] != frozen["sha256"]:
         raise ValueError("frozen holdout SHA-256 changed since last build")
-    entries = [
-        _entry(p)
-        for p in sorted(Path(episodes_dir).resolve().iterdir())
-        if p.is_dir() and (p != output.parent or (p / "meta.json").exists())
-    ]
-    splits = _split(entries, frozen["episodes"] if frozen else None)
+    held = frozen["episodes"] if frozen else None
+    sealed = held if reuse_frozen_holdout else []
+    protected = {Path(e["path"]).resolve() for e in sealed}
+    names = {e["episode_id"] for e in sealed}
+    locked = {e[k] for e in sealed for k in IDS}
+    entries = []
+    for root in (episodes_dir, *extra_episode_dirs):
+        root = Path(root).resolve()
+        if _protected_path(root, protected):
+            continue
+        for p in sorted(root.iterdir()):
+            if p.name in names or _protected_path(p, protected) or not p.is_dir():
+                continue
+            if p == output.parent and not (p / "meta.json").exists():
+                continue
+            if reuse_frozen_holdout:
+                check_correction(read_json(p / "meta.json"), locked)
+            entries.append(_entry(p))
+    splits = _split(entries + sealed, held, pins)
+    if reuse_frozen_holdout:
+        splits["holdout"] = [dict(e) for e in sealed]
+    blocked = set(blocked_spawn_buckets)
+    for e in splits["train"] + splits["val"]:
+        if e["spawn_bucket"] in blocked:
+            raise ValueError("blocked holdout spawn bucket")
+    scope = "train_val_only" if reuse_frozen_holdout else "all"
     classify = _slice_fn(splits["train"])
     for e in splits["val"] + splits["holdout"]:
         e["slice"] = classify(e)
@@ -377,11 +456,13 @@ def build_dataset_manifest(episodes_dir, output, frozen_holdout=None):
         "splits": splits,
         "holdout_manifest": str(side),
         "holdout_sha256": seal["sha256"],
-        "near_duplicates": detect_near_duplicates(splits),
+        "near_duplicates": detect_near_duplicates(_audit_scope(splits, scope)),
         "subsets": {
             str(k): v for k, v in learning_curve_subsets(splits["train"]).items()
         },
     }
+    if reuse_frozen_holdout:
+        manifest["near_duplicates_scope"] = scope
     output.parent.mkdir(parents=True, exist_ok=True)
     if not frozen:
         _write(side, seal, "x")
@@ -403,6 +484,7 @@ def verify_manifest(manifest, verify_files: bool = True):
         str(k): v for k, v in learning_curve_subsets(splits["train"]).items()
     }:
         raise ValueError("invalid subsets")
+    splits = _audit_scope(splits, m.get("near_duplicates_scope", "all"))
     if not verify_files:
         return m
     for entries in splits.values():
@@ -414,7 +496,8 @@ def verify_manifest(manifest, verify_files: bool = True):
 
 def stats(manifest):
     result = {}
-    for split, entries in manifest["splits"].items():
+    scope = manifest.get("near_duplicates_scope", "all")
+    for split, entries in _audit_scope(manifest["splits"], scope).items():
         counts, weights = Counter(), Counter()
         for e in entries:
             w, c = compute_transition_weights(trajectory(e))
@@ -441,12 +524,27 @@ def main(argv=None):
     build.add_argument("episodes_dir")
     build.add_argument("--output", required=True)
     build.add_argument("--frozen-holdout")
+    build.add_argument("--extra-episodes-dir", action="append", default=[])
+    build.add_argument("--reuse-frozen-holdout", action="store_true")
+    for flag in ("--train-sessions", "--val-sessions", "--blocked-spawn-buckets"):
+        build.add_argument(
+            flag,
+            action="extend",
+            type=lambda s: [x.strip() for x in s.split(",") if x.strip()],
+        )
     for name in ("verify", "stats"):
         sub.add_parser(name).add_argument("manifest")
     args = parser.parse_args(argv)
     if args.cmd == "build":
         report = build_dataset_manifest(
-            args.episodes_dir, args.output, args.frozen_holdout
+            args.episodes_dir,
+            args.output,
+            args.frozen_holdout,
+            extra_episode_dirs=args.extra_episodes_dir,
+            train_sessions=args.train_sessions,
+            val_sessions=args.val_sessions,
+            blocked_spawn_buckets=args.blocked_spawn_buckets or (),
+            reuse_frozen_holdout=args.reuse_frozen_holdout,
         )
     else:
         m = verify_manifest(args.manifest)
@@ -457,3 +555,7 @@ def main(argv=None):
         )
     print(json.dumps(report))
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

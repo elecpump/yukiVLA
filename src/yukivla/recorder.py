@@ -283,7 +283,11 @@ class Recorder:
             "bytes_written": 0,
             "max_poll_gap_ms": 0,
         }
-        if mode in ("takeover", "dagger"):
+        if (
+            mode in ("takeover", "dagger")
+            or frozen_holdout is not None
+            or blocked_spawn_buckets
+        ):
             assert_no_holdout_leakage(
                 self.meta, frozen_holdout, blocked_spawn_buckets=blocked_spawn_buckets
             )

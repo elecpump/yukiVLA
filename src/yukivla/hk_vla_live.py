@@ -7,6 +7,8 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
+
 from .dataset_v2 import resolve_instruction
 from .eval_suites import AntiLeakagePolicyWrapper
 from .hk_dirtmouth import (
@@ -87,6 +89,12 @@ def main(argv=None):
     task = replace(task, instruction=instruction)
     override = args.allow_unverified_checkpoint
     engine = load_vla_checkpoint(args.checkpoint, require_live_gate=not override)
+    if engine.config.backend == "smolvlm2":
+        dummy = np.zeros((720, 1280, 3), np.uint8)
+        engine.predict_step([dummy], task.instruction)
+        if engine.config.history_k > 1:
+            engine.predict_step([dummy, dummy], task.instruction)
+        engine.reset_cache()
     k = engine.config.history_k
     hwnd = resolve_hwnd(
         hwnd=args.hwnd, window_title=None if args.hwnd else args.window_title
@@ -123,7 +131,7 @@ def main(argv=None):
                     AntiLeakagePolicyWrapper(policy, "real_vla"),
                     perception=None,
                     verifier=DirtmouthTaskVerifier(
-                        DirtmouthPerceptor(), independent=True
+                        DirtmouthPerceptor(), independent=True, defer_before_interact=True
                     ),
                     history_k=k,
                     ring_capacity=max(8, k),

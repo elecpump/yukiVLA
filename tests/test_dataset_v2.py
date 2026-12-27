@@ -210,3 +210,100 @@ def test_dataset_cli(tmp_path, capsys):
         assert ds.main(args) == 0
         result = json.loads(capsys.readouterr().out)
     assert result["train"]["ratios"]["UP"] == 1 / 7
+
+
+def test_sealed_rebuild(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    root, path = pilot(tmp_path)
+    hold = ds.read_json(path)["splits"]["holdout"]
+    protected = [Path(e["path"]) for e in hold]
+
+    def guard(fn):
+        def guarded(p, *args, **kw):
+            assert not any(Path(p).is_relative_to(h) for h in protected)
+            return fn(p, *args, **kw)
+
+        return guarded
+
+    monkeypatch.setattr(Path, "open", guard(Path.open))
+    monkeypatch.setattr(cv2, "imread", guard(cv2.imread))
+    pins = {
+        "train_sessions": [f"s{i}" for i in range(9)],
+        "val_sessions": ["s9"],
+        "reuse_frozen_holdout": True,
+    }
+    first = ds.build_dataset_manifest(root, path, **pins)
+    extra = tmp_path / "extra"
+    episode(extra, 20)
+    pins.update(extra_episode_dirs=[extra])
+    with pytest.raises(ValueError, match="unpinned"):
+        ds.build_dataset_manifest(root, path, **pins)
+    pins["train_sessions"].append("s20")
+    rebuilt = ds.build_dataset_manifest(root, path, **pins)
+    assert ds.verify_manifest(path) == rebuilt
+    assert set(ds.stats(rebuilt)) == {"train", "val"}
+    assert rebuilt["near_duplicates_scope"] == "train_val_only"
+    assert rebuilt["splits"]["val"] == first["splits"]["val"]
+    assert rebuilt["splits"]["holdout"] == hold
+    with pytest.raises(ValueError, match="scope"):
+        ds.verify_manifest(rebuilt | {"near_duplicates_scope": "bad"}, False)
+    with pytest.raises(ValueError, match="blocked"):
+        ds.build_dataset_manifest(root, path, blocked_spawn_buckets=["town"], **pins)
+    for override in (
+        {"val_sessions": None},
+        {"val_sessions": []},
+        {"val_sessions": ["s1"]},
+        {"val_sessions": ["ghost"]},
+        {"extra_episode_dirs": [extra, extra]},
+    ):
+        with pytest.raises(ValueError):
+            ds.build_dataset_manifest(root, path, **(pins | override))
+    for i in (0, 9):
+        file = root / str(i) / "meta.json"
+        data = file.read_bytes()
+        file.write_bytes(data + b" ")
+        with pytest.raises(ValueError, match="changed"):
+            ds.verify_manifest(path)
+        file.write_bytes(data)
+    episode(extra, 21, recording_session_id="s20", parent_trajectory_id="p9")
+    with pytest.raises(ValueError, match="parent"):
+        ds.build_dataset_manifest(root, path, **pins)
+    side = Path(rebuilt["holdout_manifest"])
+    ds._write(side, ds.read_json(side) | {"sha256": "bad"})
+    with pytest.raises(ValueError, match="SHA"):
+        ds.verify_manifest(path)
+
+
+@pytest.mark.parametrize("key", ds.IDS)
+def test_reuse_collision(tmp_path, key):
+    root, path = pilot(tmp_path)
+    hold = ds.read_json(path)["splits"]["holdout"]
+    episode(root, 20, **{key: hold[0][key]})
+    with pytest.raises(ValueError, match="frozen"):
+        ds.build_dataset_manifest(root, path, reuse_frozen_holdout=True)
+
+
+def test_pinned_cli(tmp_path, capsys):
+    root, path = pilot(tmp_path)
+    extra = tmp_path / "extra"
+    episode(extra, 20)
+    args = [
+        "build",
+        str(root),
+        "--output",
+        str(path),
+        "--extra-episodes-dir",
+        str(extra),
+        "--train-sessions",
+        "s0,s1,s2,s3,s4,s5,s6,s7,s8",
+        "--train-sessions",
+        "s20",
+        "--val-sessions",
+        "s9",
+        "--reuse-frozen-holdout",
+        "--blocked-spawn-buckets",
+        "edge,other",
+    ]
+    assert ds.main(args) == 0
+    assert json.loads(capsys.readouterr().out) == ds.verify_manifest(path)
