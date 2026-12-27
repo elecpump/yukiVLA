@@ -9,6 +9,9 @@ dependencies = ["py-trees>=2.3,<3", "opencv-python-headless>=4.10,<5", "numpy>=2
 dev = ["pytest>=8,<10"]
 
 [project.scripts]
+yukivla-hk-combat = "yukivla.hk_combat_live:main"
+yukivla-record-combat = "yukivla.combat_recorder:main"
+yukivla-train-combat = "yukivla.combat_train:main"
 yukivla-eval-suites = "yukivla.eval_suites:main"
 yukivla-hk-vla = "yukivla.hk_vla_live:main"
 yukivla-dagger-eval = "yukivla.dagger_eval:main"

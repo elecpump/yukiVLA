@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import atexit
+import signal
+import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-import signal
 from threading import Event, Lock, Thread, current_thread, main_thread
-import time
+from typing import TYPE_CHECKING
 
 from .contracts import (
     ExecutorGuardState, FramePacket, KeyEvent, OutcomeStatus,
@@ -23,6 +24,9 @@ from .contracts_v2 import (
 from .executor import ExecutorError
 from .executor_v2 import ActionRejected, MultiKeyExecutor
 from .live_backend import LiveBackend, PreflightError
+
+if TYPE_CHECKING:
+    from .combat_tasks import SafetyStopLatch
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,6 +139,9 @@ class LiveRunnerV2:
                  ring_capacity: int = 8,
                  capture_interval_ms: int = 10,
                  watchdog_interval_ms: int = 2,
+                 executor_factory: Callable[..., MultiKeyExecutor] | None = None,
+                 safety_latch: SafetyStopLatch | None = None,
+                 capture_observer: Callable[[FramePacket], None] | None = None,
                  clock_ns: Callable[[], int] = time.perf_counter_ns):
         if capture_interval_ms <= 0 or watchdog_interval_ms <= 0 or history_k <= 0:
             raise ValueError("intervals and history_k must be positive")
@@ -147,6 +154,8 @@ class LiveRunnerV2:
         self.policy = policy
         self.verifier = verifier
         self.perception = perception
+        self.safety_latch = safety_latch
+        self.capture_observer = capture_observer
         self.policy_id = policy_id
         self.model_revision = model_revision
         self.history_k = history_k
@@ -154,7 +163,8 @@ class LiveRunnerV2:
         self.capture_interval_ms = capture_interval_ms
         self.watchdog_interval_ms = watchdog_interval_ms
         self.clock_ns = clock_ns
-        self.executor = MultiKeyExecutor(backend.send_key)
+        factory = MultiKeyExecutor if executor_factory is None else executor_factory
+        self.executor = factory(backend.send_key)
         self._session: _SessionV2 | None = None
         self._closed = False
         atexit.register(self.close)
@@ -341,6 +351,10 @@ class LiveRunnerV2:
             self._finish_locked(session, clock_ms, OutcomeStatus.FAILED, Reason.WINDOW_FOCUS_LOST.value)
         elif session.cancel.is_set() or self.backend.is_cancelled():
             self._finish_locked(session, clock_ms, OutcomeStatus.CANCELLED, Reason.USER_CANCELLED.value)
+        elif self.safety_latch is not None:
+            snap = self.safety_latch.snapshot()
+            if snap.stop_requested:
+                self._finish_locked(session, clock_ms, OutcomeStatus.CANCELLED, snap.reason)
         return self._active(session)
 
     def _complete_due_taps_locked(self, session: _SessionV2, clock_ms: int) -> None:
@@ -518,6 +532,8 @@ class LiveRunnerV2:
                 if (frame.source != Source.LIVE or frame.frame_id != frame_id
                         or frame.captured_at_ms != captured_at):
                     raise ValueError("live backend changed frame provenance")
+                if self.capture_observer is not None:
+                    self.capture_observer(frame)
                 obs = self.perception(frame) if self.perception is not None else None
                 if obs is not None and (obs.frame_id, obs.captured_at_ms, obs.source) != (
                         frame_id, captured_at, Source.LIVE):
@@ -798,7 +814,7 @@ class LiveRunnerV2:
                 step_index=step_idx,
                 valid_until_ms=step.valid_until_ms,
                 proposed_action=step,
-                accepted_action=step,
+                accepted_action=getattr(self.executor, "last_applied_action", step),
                 emitted_start=start_idx,
                 verifier_result=verifier_result,
             )

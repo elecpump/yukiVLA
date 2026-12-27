@@ -248,6 +248,8 @@ def _resize_axis(image, dst, lanczos):
 
 
 class SmolVLM2VLAEngine:
+    _make_head = staticmethod(ActionHead)
+
     @property
     def config(self):
         return self._state.config
@@ -294,7 +296,7 @@ class SmolVLM2VLAEngine:
         base.vision_model.requires_grad_(not config.freeze_vision)
         if not config.freeze_vision:
             base.vision_model.float()
-        self.action_head = ActionHead(base.config.text_config.hidden_size, config).to(
+        self.action_head = self._make_head(base.config.text_config.hidden_size, config).to(
             "cuda", torch.float32
         )
         self._token_cache = OrderedDict()
@@ -425,6 +427,36 @@ class SmolVLM2VLAEngine:
             groups.append({"params": vision, "vision": True})
         return groups
 
+    def _begin_update(self, lr, vision_lr):
+        import torch
+
+        self.reset_cache()
+        self.model.train()
+        if self.config.freeze_vision:
+            self.base.vision_model.eval()
+        if self.optimizer is None:
+            self.optimizer = torch.optim.AdamW(self._optimizer_groups(), lr=lr)
+        vision_rate = lr * 0.1 if vision_lr is None else vision_lr
+        for group in self.optimizer.param_groups:
+            group["lr"] = vision_rate if group.get("vision") else lr
+        self.optimizer.zero_grad(set_to_none=True)
+
+    def _finish_update(self, loss):
+        import torch
+
+        if not torch.isfinite(loss):
+            raise ValueError("nonfinite loss")
+        loss.backward()
+        params = [p for group in self.optimizer.param_groups for p in group["params"]]
+        if not torch.stack(
+            [torch.isfinite(p.grad).all() for p in params if p.grad is not None]
+        ).all():
+            raise ValueError("nonfinite gradients")
+        torch.nn.utils.clip_grad_norm_(params, max_norm=1.0, error_if_nonfinite=True)
+        if self.config.offline_gate_passed:
+            self._state.config = replace(self.config, offline_gate_passed=False)
+        self.optimizer.step()
+
     def train_step(
         self,
         frames,
@@ -444,16 +476,7 @@ class SmolVLM2VLAEngine:
         import torch
         import torch.nn.functional as F
 
-        self.reset_cache()
-        self.model.train()
-        if self.config.freeze_vision:
-            self.base.vision_model.eval()
-        if self.optimizer is None:
-            self.optimizer = torch.optim.AdamW(self._optimizer_groups(), lr=lr)
-        vision_rate = lr * 0.1 if vision_lr is None else vision_lr
-        for group in self.optimizer.param_groups:
-            group["lr"] = vision_rate if group.get("vision") else lr
-        self.optimizer.zero_grad(set_to_none=True)
+        self._begin_update(lr, vision_lr)
         d, u = self.forward(frames, instructions)
 
         def tensor(x):
@@ -476,18 +499,7 @@ class SmolVLM2VLAEngine:
         loss = (
             (ce + up_loss_weight * bce) * valid * tensor(weights)[:, None]
         ).sum() / valid.sum()
-        if not torch.isfinite(loss):
-            raise ValueError("nonfinite loss")
-        loss.backward()
-        params = [p for group in self.optimizer.param_groups for p in group["params"]]
-        if not torch.stack(
-            [torch.isfinite(p.grad).all() for p in params if p.grad is not None]
-        ).all():
-            raise ValueError("nonfinite gradients")
-        torch.nn.utils.clip_grad_norm_(params, max_norm=1.0, error_if_nonfinite=True)
-        if self.config.offline_gate_passed:
-            self._state.config = replace(self.config, offline_gate_passed=False)
-        self.optimizer.step()
+        self._finish_update(loss)
         return loss.item()
 
     def predict_step(self, frames, instruction, *, reset_cache=False):
@@ -531,10 +543,9 @@ class SmolVLM2VLAEngine:
             hidden = self._language(self.tokens, combined)
             torch.cuda.synchronize()
             language = perf_counter()
-            d, u = self._head(hidden)
+            outputs = self._head(hidden)
             return (
-                d[0].cpu().numpy(),
-                u[0].cpu().numpy(),
+                *(head[0].cpu().numpy() for head in outputs),
                 _telemetry([start, ready, vision, language, perf_counter()], hit),
             )
 
