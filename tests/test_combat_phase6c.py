@@ -250,3 +250,47 @@ def test_cli(tmp_path, monkeypatch, capsys, clean):
     assert report["hud"]["final_hp"] == 5
     assert report["os_release_verified"] is clean
     assert not backend.keys and code == int(not clean)
+
+
+def test_cli_threshold_overrides(tmp_path, monkeypatch, capsys):
+    engine = CombatLinearStubEngine(CombatVLAConfig(backend="linear_stub"))
+    engine.weights.fill(0)
+    engine.save(tmp_path)
+    with pytest.raises(SystemExit):
+        live.main(["--checkpoint", str(tmp_path), "--jump-threshold", "0.45"])
+    with pytest.raises(SystemExit):
+        live.main(
+            [
+                "--checkpoint",
+                str(tmp_path),
+                "--allow-unverified-checkpoint",
+                "--jump-threshold",
+                "1.5",
+            ]
+        )
+    backend = Backend()
+    monkeypatch.setattr(live, "Win32Backend", lambda *a, **kw: nullcontext(backend))
+    monkeypatch.setattr(live, "resolve_hwnd", lambda **kw: 42)
+    monkeypatch.setattr(live, "get_window_identity", lambda h: {"hwnd": h})
+    monkeypatch.setattr(
+        live,
+        "sample_os_keys",
+        lambda keys, samples, interval_s: {"verified": True, "down_keys": []},
+    )
+    code = live.main(
+        [
+            "--checkpoint",
+            str(tmp_path),
+            "--allow-unverified-checkpoint",
+            "--max-duration-s",
+            "0.25",
+            "--jump-threshold",
+            "0.42",
+            "--attack-threshold",
+            "0.38",
+        ]
+    )
+    report = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert report["checkpoint_config"]["jump_threshold"] == pytest.approx(0.42)
+    assert report["checkpoint_config"]["attack_threshold"] == pytest.approx(0.38)

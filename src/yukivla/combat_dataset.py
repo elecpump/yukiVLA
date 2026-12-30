@@ -373,7 +373,9 @@ class CombatSample:
     episode_id: str
 
 
-def episode_samples(entry, config, latency_offset_ms=0, history_dt_range=None):
+def episode_samples(
+    entry, config, latency_offset_ms=0, history_dt_range=None, *, trim_leading_stop=False
+):
     path = Path(entry["path"])
     meta, frames, tl, _ = _load(path)
     if any(getattr(config, k) and not meta[k] for k in ("enable_dash", "enable_focus")):
@@ -382,6 +384,7 @@ def episode_samples(entry, config, latency_offset_ms=0, history_dt_range=None):
     history = []
     k = config.history_k
     low = 0
+    seen_active = not trim_leading_stop
     for frame in frames:
         t = frame["at_ms"]
         history.append((t, path / frame["path"]))
@@ -396,6 +399,11 @@ def episode_samples(entry, config, latency_offset_ms=0, history_dt_range=None):
                 low += 1
             candidates = tuple(history[low:])
         targets, masks = tl.sample(t, config, latency_offset_ms)
+        if not seen_active:
+            if any(targets[name][0] for name in targets):
+                seen_active = True
+            else:
+                continue
         start = t + latency_offset_ms
         boost = targets["attack"][0] or tl.jump_edge_in(
             start, start + config.step_duration_ms
@@ -422,14 +430,23 @@ def build_combat_samples(
     config: CombatVLAConfig,
     latency_offset_ms=0,
     history_dt_range=None,
+    trim_leading_stop=False,
 ):
     if split not in ("train", "val"):
         raise ValueError("sealed split")
+    if split != "train" and trim_leading_stop:
+        raise ValueError("trim_leading_stop is train-only")
     rows = verify_combat_manifest(manifest, False)["splits"][split]
     audit_entries(rows)
     return [
         s
         for row in rows
-        for s in episode_samples(row, config, latency_offset_ms, history_dt_range)[0]
+        for s in episode_samples(
+            row,
+            config,
+            latency_offset_ms,
+            history_dt_range,
+            trim_leading_stop=trim_leading_stop,
+        )[0]
         if any(map(any, s.masks.values()))
     ]

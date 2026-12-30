@@ -79,6 +79,8 @@ def _arguments(argv):
     parser.add_argument("--window-title", default="Hollow Knight")
     parser.add_argument("--hwnd", type=int)
     parser.add_argument("--focus-wait", type=float, default=30)
+    parser.add_argument("--jump-threshold", type=float)
+    parser.add_argument("--attack-threshold", type=float)
     parser.add_argument("--scancode", action="store_true")
     parser.add_argument("--wasd", action="store_true")
     keys = ("left", "right", "up", "down", "jump", "attack", "dash", "focus")
@@ -91,8 +93,22 @@ def _arguments(argv):
         or not 0 <= args.focus_wait < math.inf
         or args.max_masks < 1
         or not 0 <= args.min_safe_hp <= args.max_masks
+        or (
+            args.jump_threshold is not None
+            and not 0 <= args.jump_threshold <= 1
+        )
+        or (
+            args.attack_threshold is not None
+            and not 0 <= args.attack_threshold <= 1
+        )
     ):
-        parser.error("invalid episode count, duration, focus wait or HP limits")
+        parser.error("invalid episode count, duration, focus wait, threshold or HP limits")
+    if (
+        args.jump_threshold is not None or args.attack_threshold is not None
+    ) and not args.allow_unverified_checkpoint:
+        parser.error(
+            "threshold overrides require --allow-unverified-checkpoint"
+        )
     mapping = (
         {"left": "A", "right": "D", "up": "W", "down": "S", "focus": "Q"}
         if args.wasd
@@ -108,6 +124,16 @@ def main(argv=None):
     args, bindings = _arguments(argv)
     override = args.allow_unverified_checkpoint
     engine = load_combat_checkpoint(args.checkpoint, require_live_gate=not override)
+    threshold_overrides = {
+        k: v
+        for k, v in (
+            ("jump_threshold", args.jump_threshold),
+            ("attack_threshold", args.attack_threshold),
+        )
+        if v is not None
+    }
+    if threshold_overrides:
+        engine.set_thresholds(**threshold_overrides)
     cfg = engine.config
     task = crossroads_task_spec(
         args.task,
@@ -168,7 +194,7 @@ def main(argv=None):
                     verifier=None,
                     history_k=cfg.history_k,
                     ring_capacity=max(8, cfg.history_k),
-                    capture_interval_ms=33,
+                    capture_interval_ms=10,
                     policy_id="combat",
                     model_revision=str(args.checkpoint),
                 ) as runner:

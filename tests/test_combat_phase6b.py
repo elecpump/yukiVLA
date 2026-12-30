@@ -481,5 +481,39 @@ def test_calibrate_works_with_readonly_config_property(manifest):
     engine = ReadOnlyConfigEngine(CombatLinearStubEngine(CFG))
     val = build_combat_samples(manifest, "val", config=CFG)
     _calibrate(engine, val)
-    assert 0 < engine.config.jump_threshold < 1
-    assert 0 < engine.config.attack_threshold < 1
+    assert 0.35 <= engine.config.jump_threshold <= 0.65
+    assert 0.30 <= engine.config.attack_threshold <= 0.70
+
+
+def test_trim_leading_stop_combat(tmp_path):
+    # First 3 frames (0, 50, 100 ms) are idle; first movement starts at 150 ms.
+    ep = episode(tmp_path / "data", "a")
+    ev_path = ep / "input_events.jsonl"
+    ev_path.write_text(
+        "".join(
+            json.dumps(x) + "\n"
+            for x in (
+                edge(150, "LEFT"),
+                edge(300, "LEFT", False),
+                edge(320, "X"),
+                edge(360, "X", False),
+            )
+        ),
+        encoding="utf8",
+    )
+    episode(tmp_path / "data", "b")
+    episode(tmp_path / "data", "c")
+    m = build_combat_manifest(
+        tmp_path / "data",
+        tmp_path / "m.json",
+        train_sessions=["a"],
+        val_sessions=["b"],
+        holdout_sessions=["c"],
+    )
+    base = build_combat_samples(m, "train", config=CFG)
+    trimmed = build_combat_samples(m, "train", config=CFG, trim_leading_stop=True)
+    assert [s.at_ms for s in trimmed] == [s.at_ms for s in base if s.at_ms >= 150]
+    # First trimmed sample still keeps its real preceding stationary frame in history!
+    assert trimmed[0].frame_paths == base[3].frame_paths
+    with pytest.raises(ValueError, match="train-only"):
+        build_combat_samples(m, "val", config=CFG, trim_leading_stop=True)

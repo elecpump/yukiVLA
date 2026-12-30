@@ -75,6 +75,10 @@ def _calibrate(engine, samples):
                 rows[name].append(
                     (float(np.exp(-np.logaddexp(0, -logits[i][0]))), s.targets[name][0])
                 )
+    grids = {
+        "jump": tuple(i / 20 for i in range(7, 14)),
+        "attack": tuple(i / 20 for i in range(6, 15)),
+    }
     changes = {}
     for name, pairs in rows.items():
         if not pairs or len({y for _, y in pairs}) < 2:
@@ -83,9 +87,10 @@ def _calibrate(engine, samples):
 
         def score(t, prob=prob, y=y):
             pred = prob >= t
-            return 2 * (pred * y).sum() / (pred.sum() + y.sum()), -abs(t - 0.5)
+            denom = pred.sum() + y.sum()
+            return (2 * (pred * y).sum() / denom if denom else 0.0), -abs(t - 0.5)
 
-        changes[name + "_threshold"] = max((i / 20 for i in range(1, 20)), key=score)
+        changes[name + "_threshold"] = max(grids[name], key=score)
     engine.set_thresholds(**changes)
 
 
@@ -107,6 +112,7 @@ def train_combat_bc(
     attack_pos_weight=5.0,
     dir_class_balance=False,
     calibrate_thresholds=False,
+    trim_leading_stop=False,
     seed=42,
     latency_offset_ms=0,
 ):
@@ -134,6 +140,7 @@ def train_combat_bc(
         config=config,
         history_dt_range=history_dt_range,
         latency_offset_ms=latency_offset_ms,
+        trim_leading_stop=trim_leading_stop,
     )
     if not samples:
         raise ValueError("empty training data")
@@ -279,6 +286,7 @@ def main(argv=None):
         "enable-focus",
         "dir-class-balance",
         "calibrate-thresholds",
+        "trim-leading-stop",
     ):
         p.add_argument("--" + flag, action="store_true")
     for flag, default in (
